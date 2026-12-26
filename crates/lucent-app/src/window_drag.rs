@@ -60,6 +60,17 @@ pub fn capture(hwnd: HWND) {
     }
 }
 
+/// Tell winit where the mouse is in the window just moved to `corner`. It keeps quiet about a move that ends at the same
+/// spot of the window as the one before, and the window moves as far as the mouse does: at a steady speed every second
+/// move was lost.
+pub fn retell(hwnd: HWND, corner: (i32, i32), cursor: (i32, i32)) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEMOVE};
+    const MK_LBUTTON: usize = 1;
+    let (x, y) = ((cursor.0 - corner.0) as u16 as u32, (cursor.1 - corner.1) as u16 as u32);
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, WPARAM(MK_LBUTTON), LPARAM((y << 16 | x) as i32 as isize)) };
+}
+
 pub fn has_capture(hwnd: HWND) -> bool {
     unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd }
 }

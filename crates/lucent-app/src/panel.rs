@@ -215,13 +215,18 @@ impl Panel {
                     return false;
                 }
                 if let Some(c) = overlay::cursor() {
+                    let was = (self.pos, self.scale);
                     self.follow(d, c);
+                    if was != (self.pos, self.scale) {
+                        let r = self.window_rect(self.pos);
+                        window_drag::retell(self.hwnd, (r.left, r.top), c);
+                    }
                 }
                 true
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 self.drag = None;
-                // The last spot: a move that leaves the mouse where it was in the window (which moved too) is not told.
+                // The last spot: the button can come up before the last move is handled.
                 if *state == ElementState::Released {
                     self.follow(d, window_drag::message_cursor());
                 }
