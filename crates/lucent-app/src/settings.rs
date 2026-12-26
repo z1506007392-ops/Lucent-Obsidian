@@ -833,6 +833,7 @@ fn build() -> Table {
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).sub().when(|s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode));
 
     b.sec(En("App icons"), None);
+    b.row(K("settings.splitOpenApps"), Some("settings.splitOpenAppsHint"), toggle!(split_open_apps));
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),

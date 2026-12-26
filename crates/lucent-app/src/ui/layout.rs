@@ -14,6 +14,8 @@ pub enum Node {
     /// « No apps » placeholder.
     Empty,
     Separator,
+    /// The line between the pinned apps and the open ones.
+    Divider,
     /// « Show desktop » strip at the far end.
     Desktop,
     /// A widget tile, by index in the dock's widget list.
@@ -23,8 +25,9 @@ pub enum Node {
 /// One entry of the strip between Start and « Show desktop », in stored layout order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Strip {
-    /// The app icons (`PinnedRunningApps`): this many apps, then the separator.
-    Apps(usize),
+    /// The app icons (`PinnedRunningApps`): this many apps, then this many open ones past a divider (drawn when there
+    /// are icons on both sides of it), then the separator.
+    Apps(usize, usize),
     /// Widget `index`, `w` CSS px wide (0 = not shown, e.g. USB with no drive).
     Widget(usize, f32),
 }
@@ -111,14 +114,20 @@ pub fn dock(size: &Size, start_ratio: f32, start_slot: usize, strip: &[Strip], e
         }
         let lead = if first { 0.0 } else { size.gap };
         match *entry {
-            Strip::Apps(apps) => {
+            Strip::Apps(before_divider, open) => {
                 first = false;
+                let apps = before_divider + open;
+                let divided = (before_divider > 0 && open > 0).then_some(before_divider);
                 if apps == 0 {
                     children.push(Child { node: Node::Empty, w: empty_w + 16.0, before: lead, after: 0.0 });
                 }
                 for i in 0..apps {
+                    if divided == Some(i) {
+                        children.push(Child { node: Node::Divider, w: 1.0, before: size.gap + 2.0, after: size.gap + 2.0 });
+                    }
                     let before = if i == 0 && apps > 0 { lead } else { 0.0 };
-                    children.push(Child { node: Node::App(i), w: slot_width(size), before, after: if i + 1 < apps { SLOT_GAP } else { 0.0 } });
+                    let after = if i + 1 < apps && divided != Some(i + 1) { SLOT_GAP } else { 0.0 };
+                    children.push(Child { node: Node::App(i), w: slot_width(size), before, after });
                 }
                 children.push(Child { node: Node::Separator, w: 1.0, before: size.gap + 2.0, after: size.gap + 2.0 });
             }
@@ -144,7 +153,7 @@ mod tests {
     #[test]
     fn the_start_button_can_sit_after_any_entry() {
         let s = size("medium");
-        let strip = [Strip::Apps(2), Strip::Widget(0, 60.0)];
+        let strip = [Strip::Apps(2, 0), Strip::Widget(0, 60.0)];
         let x = |slot| dock(&s, 1.0, slot, &strip, 0.0, false).get(Node::Start).map(|p| p.x).unwrap();
         let app0 = |slot| dock(&s, 1.0, slot, &strip, 0.0, false).get(Node::App(0)).map(|p| p.x).unwrap();
         let w0 = |slot| dock(&s, 1.0, slot, &strip, 0.0, false).get(Node::Widget(0)).map(|p| p.x).unwrap();
@@ -159,7 +168,7 @@ mod tests {
     #[test]
     fn the_bar_matches_the_webview_boxes() {
         let s = size("medium");
-        let l = dock(&s, 1.0, 0, &[Strip::Apps(3)], 0.0, false);
+        let l = dock(&s, 1.0, 0, &[Strip::Apps(3, 0)], 0.0, false);
         // 1 + 10 | 36 + 6 | 3 x 42 + 2 x 2 | 8 + 1 + 8 | 2 + 14 | 10 + 1
         assert_eq!(l.width, 11.0 + 42.0 + 130.0 + 17.0 + 16.0 + 11.0);
         assert_eq!(l.get(Node::Start), Some(Placed { node: Node::Start, x: 11.0, w: 36.0 }));
@@ -167,9 +176,9 @@ mod tests {
         assert_eq!(l.get(Node::App(1)).map(|p| p.x), Some(97.0));
         assert_eq!(l.get(Node::Desktop).map(|p| p.x + p.w), Some(l.width - 11.0));
         // A stretched Start button pushes the rest along.
-        assert_eq!(dock(&s, 2.5, 0, &[Strip::Apps(3)], 0.0, false).width, l.width + 54.0);
+        assert_eq!(dock(&s, 2.5, 0, &[Strip::Apps(3, 0)], 0.0, false).width, l.width + 54.0);
         // Widgets follow the separator, a gap apart; a hidden one (0 px) takes no room.
-        let w = dock(&s, 1.0, 0, &[Strip::Apps(3), Strip::Widget(0, 100.0), Strip::Widget(1, 0.0), Strip::Widget(2, 36.0)], 0.0, false);
+        let w = dock(&s, 1.0, 0, &[Strip::Apps(3, 0), Strip::Widget(0, 100.0), Strip::Widget(1, 0.0), Strip::Widget(2, 36.0)], 0.0, false);
         let sep = l.get(Node::Separator).unwrap();
         assert_eq!(w.get(Node::Widget(0)).map(|p| p.x), Some(sep.x + 1.0 + 8.0 + 6.0));
         assert_eq!(w.get(Node::Widget(1)), None);
@@ -178,9 +187,24 @@ mod tests {
     }
 
     #[test]
+    fn a_divider_parts_the_open_apps_when_both_sides_have_icons() {
+        let s = size("medium");
+        let l = |pinned, open| dock(&s, 1.0, 0, &[Strip::Apps(pinned, open)], 40.0, false);
+        let both = l(2, 1);
+        let at = |n| both.get(n).map(|p| p.x).unwrap();
+        assert_eq!(at(Node::Divider), at(Node::App(1)) + 42.0 + 8.0);
+        assert_eq!(at(Node::App(2)), at(Node::Divider) + 1.0 + 8.0);
+        assert_eq!(at(Node::Separator), at(Node::App(2)) + 42.0 + 8.0, "the line after the apps stays");
+        // Nothing on one side: no line, and the very same bar as with all the icons together.
+        assert!(l(3, 0).get(Node::Divider).is_none() && l(0, 3).get(Node::Divider).is_none() && l(0, 0).get(Node::Divider).is_none());
+        assert_eq!(l(3, 0), l(0, 3));
+        assert_eq!(both.width, l(3, 0).width + 17.0 - SLOT_GAP);
+    }
+
+    #[test]
     fn right_to_left_mirrors_the_whole_row() {
         let s = size("medium");
-        let (ltr, rtl) = (dock(&s, 1.0, 0, &[Strip::Apps(2), Strip::Widget(0, 80.0)], 0.0, false), dock(&s, 1.0, 0, &[Strip::Apps(2), Strip::Widget(0, 80.0)], 0.0, true));
+        let (ltr, rtl) = (dock(&s, 1.0, 0, &[Strip::Apps(2, 0), Strip::Widget(0, 80.0)], 0.0, false), dock(&s, 1.0, 0, &[Strip::Apps(2, 0), Strip::Widget(0, 80.0)], 0.0, true));
         assert_eq!(ltr.width, rtl.width);
         for (a, b) in ltr.items.iter().zip(&rtl.items) {
             assert_eq!(a.node, b.node);
@@ -192,6 +216,6 @@ mod tests {
         assert!(rtl.get(Node::App(0)).unwrap().x > rtl.get(Node::App(1)).unwrap().x);
         assert_eq!(rtl.slots().iter().map(|s| s.0).collect::<Vec<_>>(), [1, 0]);
         // No apps: the placeholder takes the strip.
-        assert!(dock(&s, 1.0, 0, &[Strip::Apps(0)], 50.0, false).get(Node::Empty).is_some_and(|p| p.w == 66.0));
+        assert!(dock(&s, 1.0, 0, &[Strip::Apps(0, 0)], 50.0, false).get(Node::Empty).is_some_and(|p| p.w == 66.0));
     }
 }
