@@ -61,7 +61,7 @@ pub(crate) fn sync(apps: &mut Vec<AppEntry>, order: &[String], data: &Data) {
             name: if name.is_empty() { tray::pin_name(icon) } else { name.to_owned() },
             icon_key: icon_key(data, icon),
             exe_path: None, pinned_path: None, launch_path: None,
-            windows: Vec::new(), is_active: false,
+            windows: Vec::new(), is_active: false, opened: None,
         });
     }
 }
@@ -116,19 +116,19 @@ impl Dock {
             }
             return None;
         }
-        let slot = self.pin_destination(p)?;
+        let slot = self.saved_slot(self.pin_destination(p)?);
         let icon = find(&self.widgets.data, &press.id)?;
         let key = format!("{PREFIX}{}|{}", tray::pin_name(icon), press.id);
         // Keep the relative order of hidden pins. Rank only the previously unranked prefix.
         let mut order = self.settings.app_order.clone();
         order.retain(|v| v != &key && !self.stands_for(v, &press.id));
-        for app in self.apps.iter().take(slot) {
-            if app.id != key && !order.contains(&app.id) {
-                order.push(app.id.clone());
+        for id in self.home.iter().take(slot) {
+            if *id != key && !order.contains(id) {
+                order.push(id.clone());
             }
         }
-        let next = self.apps.iter().skip(slot).find(|a| a.id != key);
-        let at = next.and_then(|a| order.iter().position(|v| v == &a.id)).unwrap_or(order.len());
+        let next = self.home.iter().skip(slot).find(|id| **id != key);
+        let at = next.and_then(|id| order.iter().position(|v| v == id)).unwrap_or(order.len());
         order.insert(at, key);
         Some(Command::TrayOrder { order, compact: tray::pin_name(icon) })
     }

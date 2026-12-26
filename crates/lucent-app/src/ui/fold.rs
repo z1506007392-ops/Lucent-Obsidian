@@ -13,7 +13,7 @@ struct Cell {
     /// Its content in the virtual strip and on screen.
     v: [f32; 4],
     s: [f32; 4],
-    /// Nothing of it is drawn (the separator between the apps and the widgets).
+    /// Nothing of it is drawn (the separator between the apps and the widgets, the divider between the apps).
     hidden: bool,
 }
 
@@ -37,10 +37,12 @@ pub struct Fold {
     screen: (f32, f32),
 }
 
-/// A slot handed to the fold: its content rect in the virtual strip, and whether it is drawn at all.
+/// A slot handed to the fold: its content rect in the virtual strip, and whether it is drawn at all. A hidden one can
+/// keep some `room` along the column (`room_at`: a line drawn there instead); 0 = none.
 pub struct Slot {
     pub v: [f32; 4],
     pub hidden: bool,
+    pub room: f32,
 }
 
 fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
@@ -59,19 +61,25 @@ impl Fold {
         let cell_h = shown.iter().map(|s| s.v[3]).fold(0.0, f32::max);
         let col_w = shown.iter().map(|s| s.v[2] + 2.0 * pad).fold(vpill[3], f32::max);
         let n = shown.len() as f32;
-        let len = (n * cell_h + (n - 1.0).max(0.0) * gap + 2.0 * pad).max(vpill[3]);
+        let kept: f32 = order.iter().filter(|s| s.hidden && s.room > 0.0).map(|s| s.room + gap).sum();
+        let len = (n * cell_h + (n - 1.0).max(0.0) * gap + kept + 2.0 * pad).max(vpill[3]);
         let col_x = if left { vpill[1] } else { screen.0 - (vh - (vpill[1] + vpill[3])) - col_w };
         let col_y = ((screen.1 - len) / 2.0).max(0.0);
         let col = [col_x, col_y, col_w, len];
         let mut cells = Vec::with_capacity(order.len());
-        let mut k = 0.0;
+        let mut y = col_y + pad;
         for (i, s) in order.iter().enumerate() {
             let lo = if i == 0 { f32::MIN } else { (order[i - 1].v[0] + order[i - 1].v[2] + s.v[0]) / 2.0 };
             let hi = order.get(i + 1).map_or(f32::MAX, |n| (s.v[0] + s.v[2] + n.v[0]) / 2.0);
-            let top = col_y + pad + k * (cell_h + gap) + (cell_h - s.v[3]) / 2.0;
-            let sr = [col_x + (col_w - s.v[2]) / 2.0, top, s.v[2], s.v[3]];
+            let sr = if s.hidden && s.room > 0.0 {
+                [col_x, y, col_w, s.room]
+            } else {
+                [col_x + (col_w - s.v[2]) / 2.0, y + (cell_h - s.v[3]) / 2.0, s.v[2], s.v[3]]
+            };
             if !s.hidden {
-                k += 1.0;
+                y += cell_h + gap;
+            } else if s.room > 0.0 {
+                y += s.room + gap;
             }
             cells.push(Cell { claim: [lo, hi], v: s.v, s: sr, hidden: s.hidden });
         }
@@ -178,6 +186,12 @@ impl Fold {
         }
     }
 
+    /// The room a hidden slot (its virtual rect) keeps in the column, on screen.
+    pub fn room_at(&self, v: [f32; 4]) -> Option<[f32; 4]> {
+        let x = v[0] + v[2] / 2.0;
+        self.cells.iter().find(|c| c.hidden && x >= c.claim[0] && x < c.claim[1]).map(|c| c.s)
+    }
+
     /// The popups on screen.
     #[cfg(test)]
     pub fn popup_rects(&self) -> Vec<[f32; 4]> {
@@ -268,14 +282,14 @@ mod tests {
     /// A top strip at y 8 (48 high) in a 1440 x 400 virtual window: start, two apps, a separator, a 100 px widget.
     fn fold(left: bool) -> Fold {
         let slots = [
-            Slot { v: [600.0, 13.0, 40.0, 38.0], hidden: false },
-            Slot { v: [644.0, 13.0, 40.0, 38.0], hidden: false },
-            Slot { v: [690.0, 13.0, 2.0, 38.0], hidden: true },
-            Slot { v: [700.0, 13.0, 100.0, 38.0], hidden: false },
-            Slot { v: [556.0, 13.0, 40.0, 38.0], hidden: false },
+            Slot { v: [600.0, 13.0, 40.0, 38.0], hidden: false, room: 0.0 },
+            Slot { v: [644.0, 13.0, 40.0, 38.0], hidden: false, room: 0.0 },
+            Slot { v: [690.0, 13.0, 2.0, 38.0], hidden: true, room: 0.0 },
+            Slot { v: [700.0, 13.0, 100.0, 38.0], hidden: false, room: 0.0 },
+            Slot { v: [556.0, 13.0, 40.0, 38.0], hidden: false, room: 0.0 },
         ];
         let vpill = if left { [550.0, 8.0, 260.0, 48.0] } else { [550.0, 344.0, 260.0, 48.0] };
-        let slots: Vec<Slot> = slots.into_iter().map(|s| Slot { v: [s.v[0], vpill[1] + 5.0, s.v[2], s.v[3]], hidden: s.hidden }).collect();
+        let slots: Vec<Slot> = slots.into_iter().map(|s| Slot { v: [s.v[0], vpill[1] + 5.0, s.v[2], s.v[3]], ..s }).collect();
         Fold::new(left, vpill, &slots, &[[620.0, 70.0, 300.0, 200.0]], (760.0, 1440.0), 760.0, 6.0, 4.0)
     }
 
@@ -305,6 +319,17 @@ mod tests {
         let body = f.rect([550.0, 8.0, 260.0, 48.0]).unwrap();
         assert_eq!((body[0], body[2]), (8.0, 112.0));
         assert!(body[1] < f.col[1] + 30.0 && body[1] + body[3] > f.col[1] + f.col[3] - 30.0);
+    }
+
+    #[test]
+    fn a_line_between_the_slots_keeps_its_room() {
+        let slot = |x: f32, line: bool| Slot { v: [x, 13.0, if line { 1.0 } else { 40.0 }, 38.0], hidden: line, room: if line { 5.0 } else { 0.0 } };
+        let f = Fold::new(true, [550.0, 8.0, 200.0, 48.0], &[slot(560.0, false), slot(610.0, true), slot(620.0, false)], &[], (760.0, 1440.0), 760.0, 6.0, 4.0);
+        assert_eq!(f.col[3], 2.0 * 38.0 + 5.0 + 2.0 * 4.0 + 12.0);
+        let s: Vec<[f32; 4]> = f.cells.iter().map(|c| c.s).collect();
+        assert_eq!((s[1][1], s[2][1]), (s[0][1] + 38.0 + 4.0, s[1][1] + 5.0 + 4.0));
+        assert_eq!(f.room_at([610.0, 13.0, 1.0, 38.0]), Some([f.col[0], s[1][1], f.col[2], 5.0]));
+        assert_eq!((f.room_at([560.0, 13.0, 40.0, 38.0]), f.rect([610.0, 20.0, 1.0, 20.0])), (None, None));
     }
 
     #[test]

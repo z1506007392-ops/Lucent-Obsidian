@@ -125,6 +125,8 @@ Icons stay in their place|图标保持原位
 They still grow under the cursor, without pushing their neighbors aside.|它们仍会在光标下放大，但不会推开相邻图标。
 Dim minimized apps|淡化已最小化的应用
 An app whose windows are all minimized shows a fainter icon.|所有窗口都已最小化的应用会显示较淡的图标。
+Open apps on their own side|已打开的应用单独一栏
+A pinned app moves past the divider while it is open and goes back to its place once it is closed. Off: pinned apps never move.|固定的应用打开后，图标移到分隔线另一边；关掉后回到原来的位置。关闭此项：固定的应用始终不动。
 Visibility of minimized apps|已最小化应用的可见度
 GPU|GPU
 Which processor draws the bar and its animations. The docks rebuild on it as soon as you pick another one.|由哪个处理器绘制任务条及其动画。选择另一个后，任务条会立即在该处理器上重建。

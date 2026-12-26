@@ -49,6 +49,41 @@ pub fn order_apps(apps: Vec<AppEntry>, order: &[String], max: usize) -> Vec<AppE
     order_by(apps, place, max)
 }
 
+/// The open apps to a side of their own, after the others, in the order they were opened. Returns how many icons come
+/// before them.
+pub fn split_open(apps: &mut [AppEntry]) -> usize {
+    apps.sort_by_key(|a| a.opened);
+    apps.iter().take_while(|a| a.opened.is_none()).count()
+}
+
+/// The open apps in `ids` were dragged into this order: they share out the places they had among the open ones.
+pub fn rank_open(apps: &mut [AppEntry], ids: &[String]) {
+    let mut places: Vec<u32> = apps.iter().filter(|a| ids.contains(&a.id)).filter_map(|a| a.opened).collect();
+    places.sort_unstable();
+    let mut places = places.into_iter();
+    for id in ids {
+        if let Some(app) = apps.iter_mut().find(|a| a.id == *id && a.opened.is_some()) {
+            app.opened = places.next();
+        }
+    }
+}
+
+/// The saved order after `from` went to `to` among the icons shown side by side (`shown`). The icons of `saved` that are
+/// not among them keep their places: the moved one goes right after its new neighbour (before the next one when first).
+pub fn move_shown(saved: &[String], shown: &[String], from: usize, to: usize) -> Vec<String> {
+    let mut next = saved.to_vec();
+    let Some(moved) = shown.get(from).filter(|_| from != to) else { return next };
+    let after = move_id(shown, from, to);
+    next.retain(|id| id != moved);
+    let find = |id: &String| next.iter().position(|v| v == id);
+    let at = match to.min(after.len() - 1).checked_sub(1) {
+        Some(before) => find(&after[before]).map(|i| i + 1),
+        None => after.get(1).and_then(find),
+    };
+    next.insert(at.unwrap_or(next.len()), moved.clone());
+    next
+}
+
 /// `items` sorted by their `place`, those without one after in their own order; `max` > 0 keeps the first ones.
 fn order_by<T>(items: Vec<T>, place: impl Fn(&T) -> Option<usize>, max: usize) -> Vec<T> {
     let mut ranked: Vec<((bool, usize), T)> = items.into_iter().enumerate().map(|(i, t)| (place(&t).map_or((true, i), |p| (false, p)), t)).collect();
@@ -96,8 +131,38 @@ mod tests {
     }
 
     #[test]
+    fn open_apps_go_past_the_others_in_the_order_they_were_opened() {
+        let app = |id: &str, opened| AppEntry { id: id.into(), name: id.into(), exe_path: None, icon_key: id.into(), pinned_path: None, launch_path: None, windows: vec![], is_active: false, opened };
+        let ids = |apps: &[AppEntry]| apps.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+        let mut apps = vec![app("a", None), app("b", Some(2)), app("c", None), app("d", Some(0)), app("e", Some(1))];
+        assert_eq!(split_open(&mut apps), 2);
+        assert_eq!(ids(&apps), ["a", "c", "d", "e", "b"]);
+        // Dragged: only the open ones trade places, an app that is gone changes nothing.
+        rank_open(&mut apps, &["b", "x", "d", "e"].map(String::from));
+        assert_eq!(split_open(&mut apps), 2);
+        assert_eq!(ids(&apps), ["a", "c", "b", "d", "e"]);
+        assert_eq!(split_open(&mut []), 0);
+    }
+
+    #[test]
+    fn moving_an_icon_leaves_the_ones_not_shown_beside_it_in_their_places() {
+        let ids = |s: &str| s.chars().map(String::from).collect::<Vec<_>>();
+        // B and D are open, so on the other side.
+        let (saved, shown) = (ids("aBcDe"), ids("ace"));
+        for (from, to, want) in [(0, 1, "BcaDe"), (0, 2, "BcDea"), (2, 0, "eaBcD"), (2, 1, "aeBcD"), (1, 0, "caBDe"), (1, 1, "aBcDe")] {
+            assert_eq!(move_shown(&saved, &shown, from, to), ids(want), "{from} -> {to}");
+        }
+        // The only one shown has nowhere else to go; everything shown is a plain move.
+        assert_eq!(move_shown(&saved, &ids("c"), 0, 0), saved);
+        let all = ids("abcd");
+        for (from, to) in (0..4).flat_map(|f| (0..4).map(move |t| (f, t))) {
+            assert_eq!(move_shown(&all, &all, from, to), move_id(&all, from, to));
+        }
+    }
+
+    #[test]
     fn an_app_keeps_its_place_when_its_id_changes() {
-        let app = |id: &str, exe: &str| AppEntry { id: id.into(), name: id.into(), exe_path: Some(exe.into()), icon_key: id.into(), pinned_path: None, launch_path: None, windows: vec![], is_active: false };
+        let app = |id: &str, exe: &str| AppEntry { id: id.into(), name: id.into(), exe_path: Some(exe.into()), icon_key: id.into(), pinned_path: None, launch_path: None, windows: vec![], is_active: false, opened: None };
         let order = [r"C:\D\app-1.0.9\Discord.exe", r"c:\p\paint.exe", r"c:\b\browser.exe", "z.lnk"].map(String::from);
         // Discord's pin moved to its launcher, Paint was pinned through its shortcut; a web app is not its browser.
         let apps = vec![app(r"C:\Start\Paint.lnk", r"C:\P\Paint.exe"), app(r"shell:AppsFolder\Web", r"C:\B\browser.exe"), app("z.lnk", r"C:\z.exe"), app(r"C:\D\Discord.exe", r"C:\D\Discord.exe")];

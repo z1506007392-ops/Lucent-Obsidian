@@ -206,6 +206,8 @@ pub const NATIVE: &[(&str, &str, &str)] = &[
     ("settings.iconMagnifyHint", "Off: the icons stay in place under the cursor, the bubble effect still follows it.", "Désactivé : les icônes restent en place sous le curseur, l'effet de bulle le suit toujours."),
     ("settings.dimMinimized", "Dim minimized apps", "Atténuer les applications réduites"),
     ("settings.dimMinimizedHint", "An app whose windows are all minimized shows a fainter icon.", "Une application dont toutes les fenêtres sont réduites affiche une icône plus pâle."),
+    ("settings.splitOpenApps", "Open apps on their own side", "Les applications ouvertes de leur côté"),
+    ("settings.splitOpenAppsHint", "A pinned app moves past the divider while it is open and goes back to its place once it is closed. Off: pinned apps never move.", "Une application épinglée passe de l'autre côté du séparateur tant qu'elle est ouverte et revient à sa place une fois fermée. Désactivé : les applications épinglées ne bougent pas."),
     ("settings.minimizedOpacity", "Visibility of minimized apps", "Visibilité des applications réduites"),
     ("widget.folder.name", "App Folder", "Dossier d'applications"),
     ("widget.folder.desc", "Group apps in one tile, with your own picture or GIF", "Regroupe des apps dans une tuile, avec votre image ou GIF"),

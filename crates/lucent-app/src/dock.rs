@@ -90,6 +90,7 @@ pub enum Key {
     App(String),
     Empty,
     Separator,
+    Divider,
     Desktop,
     Widget(usize),
 }
@@ -118,6 +119,8 @@ pub enum Command {
     Unpin(String),
     /// The new `appOrder`.
     SaveOrder(Vec<String>),
+    /// The open apps past the divider, dragged into this order.
+    OpenOrder(Vec<String>),
     TrayOrder { order: Vec<String>, compact: String },
     Settings,
     /// Undo the last change to the bar (main.rs keeps the history).
@@ -387,6 +390,10 @@ pub struct Dock {
     pub theme: Theme,
     pub size: Size,
     pub apps: Vec<AppEntry>,
+    /// How many of them come before the divider: the open ones have their own side (`split_open_apps`). All when off.
+    shelf: usize,
+    /// Their ids in the saved order, whichever side they are on.
+    home: Vec<String>,
     pub icons: Layers,
     pub pictures: crate::ui::icons::Pictures,
     pub media: Option<Media>,
@@ -411,6 +418,8 @@ pub struct Dock {
     label_app: Option<String>,
     press: Option<Press>,
     last_modified_click: Option<LastModifiedClick>,
+    /// The last plain click on an app icon: its id, where and when.
+    last_click: Option<(String, (f32, f32), Instant)>,
     /// Shift held: a right click opens the app's extended menu (main.rs feeds it the keyboard state).
     shift: bool,
     drag: Option<Drag>,
@@ -506,6 +515,12 @@ fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
 
 /// Half-width of the separator's drag handle, CSS px.
 const SEP_GRAB: f32 = 7.0;
+/// What the divider between the apps takes of a side bar's column, besides the gaps around it (CSS px).
+const DIVIDER_ROOM: f32 = 5.0;
+/// How strongly it is drawn: it parts two groups of icons, so it shows more than the line after the apps.
+const DIVIDER_INK: f32 = 0.32;
+/// Two clicks this close in time at the same spot are one double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 pub fn in_capsule(r: [f32; 4], radius: f32, p: (f32, f32)) -> bool {
     let (hw, hh) = (r[2] / 2.0, r[3] / 2.0);
@@ -533,6 +548,8 @@ impl Dock {
             theme,
             size,
             apps: Vec::new(),
+            shelf: 0,
+            home: Vec::new(),
             icons: Layers::default(),
             pictures: Default::default(),
             media: None,
@@ -554,6 +571,7 @@ impl Dock {
             label_app: None,
             press: None,
             last_modified_click: None,
+            last_click: None,
             shift: false,
             drag: None,
             tray_press: None,
@@ -693,7 +711,11 @@ impl Dock {
                     Node::Widget(k) => tiles.iter().find(|t| t.0 == k)?.1,
                     node => self.rect_of(&self.key(node), it.w),
                 };
-                Some(Slot { v, hidden: matches!(it.node, Node::Separator | Node::Empty) })
+                Some(Slot {
+                    v,
+                    hidden: matches!(it.node, Node::Separator | Node::Divider | Node::Empty),
+                    room: if it.node == Node::Divider { DIVIDER_ROOM } else { 0.0 },
+                })
             })
             .collect();
         let popups: Vec<[f32; 4]> = self.menu.as_ref().map(|m| m.rect).into_iter().chain(self.widgets.flyout_rect()).chain(self.preview.as_ref().map(|pv| pv.rect)).collect();
@@ -769,7 +791,7 @@ impl Dock {
         Widgets::strip(&self.layout_items, &self.widgets)
             .into_iter()
             .filter_map(|e| match e {
-                widgets::StripEntry::Apps => Some(Strip::Apps(self.apps.len())),
+                widgets::StripEntry::Apps => Some(Strip::Apps(self.shelf, self.apps.len().saturating_sub(self.shelf))),
                 widgets::StripEntry::Widget(k) => {
                     let w = self.widgets.widths[k];
                     (w > 0.0).then_some(Strip::Widget(k, w))
@@ -1064,7 +1086,21 @@ impl Dock {
             .filter_map(|s| self.pin_center(s))
             .filter(|&c| if self.rtl() { c > at } else { c < at }).count();
         let max = self.settings.apps_max as usize;
+        // A new pin is not open: it stays before the divider.
+        let index = index.min(self.shelf);
         Some(if max > 0 { index.min(max - 1) } else { index })
+    }
+
+    /// Where an icon dropped at `slot` on the bar (`pin_destination`) goes in the saved order, which holds the open apps
+    /// at their pinned places.
+    pub fn saved_slot(&self, slot: usize) -> usize {
+        let place = |i: usize| self.home.iter().position(|id| *id == self.apps[i].id).unwrap_or(i);
+        match slot.min(self.shelf).checked_sub(1) {
+            Some(before) => place(before) + 1,
+            None if self.shelf > 0 => place(0),
+            // Every icon is on the open side: after the last pin.
+            None => (0..self.apps.len()).filter(|&i| self.apps[i].pinned_path.is_some()).map(|i| place(i) + 1).max().unwrap_or(0),
+        }
     }
 
     pub fn preview_pin(&mut self, slot: Option<usize>) -> bool {
@@ -1083,11 +1119,12 @@ impl Dock {
         let slot = self.pin_slot?;
         let [x, y, w, h] = self.screen_pill();
         let len = self.size.icon * 0.85;
-        let after = slot >= self.apps.len();
+        // The last place before the divider (or the end) is after its neighbour, not before the first open app.
+        let after = slot >= self.shelf && self.shelf > 0;
         let mut at = if self.apps.is_empty() {
             if self.side() { y + h / 2.0 } else { self.pin_center(&self.layout.get(Node::Empty)?)? }
         } else {
-            let node = self.layout.get(Node::App(slot.min(self.apps.len() - 1)))?;
+            let node = self.layout.get(Node::App(if after { self.shelf - 1 } else { slot.min(self.apps.len() - 1) }))?;
             let step = if self.side() { self.tile() + self.size.gap.max(4.0) } else { node.w + layout::SLOT_GAP };
             self.pin_center(&node)? + if after != self.rtl() { step / 2.0 } else { -step / 2.0 }
         };
@@ -1156,7 +1193,10 @@ impl Dock {
     fn open_preview(&mut self, app_id: &str, m: &mut dyn Measure, s: f32) {
         let Some(i) = self.apps.iter().position(|a| a.id == app_id) else { return self.close_preview() };
         let Some(node) = self.layout.get(Node::App(i)) else { return self.close_preview() };
-        let anchor = self.rect_of(&Key::App(app_id.to_string()), node.w);
+        let mut anchor = self.rect_of(&Key::App(app_id.to_string()), node.w);
+        // Over the icon's place, not where it is while it slides there.
+        let bar = self.pill();
+        anchor[0] = bar[0] + (bar[2] - self.layout.width) / 2.0 + node.x;
         let style = TextStyle { size: preview::TITLE_FONT * s, weight: 400, icons: false };
         let title_of = |t: &str, max: f32| preview::ellipsize(t, max, |x| m.measure(x, style)[0] / s);
         let pill = self.pill();
@@ -1183,6 +1223,7 @@ impl Dock {
             Node::App(i) => Key::App(self.apps.get(i).map(|a| a.id.clone()).unwrap_or_default()),
             Node::Empty => Key::Empty,
             Node::Separator => Key::Separator,
+            Node::Divider => Key::Divider,
             Node::Desktop => Key::Desktop,
             Node::Widget(k) => Key::Widget(k),
         }
@@ -1225,11 +1266,15 @@ impl Dock {
         }
     }
 
-    /// On the separator after the open apps (Â±`SEP_GRAB` px): its handle, which drags the whole group.
+    /// On the separator after the open apps (Â±`SEP_GRAB` px): its handle, which drags the whole group. So does the
+    /// divider among them.
     fn separator_at(&self, p: (f32, f32)) -> bool {
-        let Some(node) = self.layout.get(Node::Separator) else { return false };
-        let r = self.rect_of(&Key::Separator, node.w);
-        (p.0 - (r[0] + r[2] / 2.0)).abs() <= SEP_GRAB
+        let on = |node: Node| {
+            let Some(it) = self.layout.get(node) else { return false };
+            let r = self.rect_of(&self.key(node), it.w);
+            (p.0 - (r[0] + r[2] / 2.0)).abs() <= SEP_GRAB
+        };
+        on(Node::Separator) || (on(Node::Divider) && self.strip_window(0).is_none_or(|(x, w)| p.0 >= x && p.0 <= x + w))
     }
 
     /// The apps group dropped `dx` px from its place: it lands before the first widget whose centre is past its own
@@ -1243,7 +1288,7 @@ impl Dock {
         let strip = self.strip();
         let centre_of = |e: &Strip| -> Option<f32> {
             match *e {
-                Strip::Apps(_) => {
+                Strip::Apps(..) => {
                     let xs: Vec<f32> = self.layout.items.iter().filter(|p| matches!(p.node, Node::App(_) | Node::Empty)).map(|p| p.x + p.w / 2.0 - half).collect();
                     (!xs.is_empty()).then(|| xs.iter().sum::<f32>() / xs.len() as f32)
                 }
@@ -1301,7 +1346,7 @@ impl Dock {
             }
             // Slots take the capsule's whole height, and the 2 px between apps belong to them.
             p.0 >= r[0] - 1.0 && p.0 < r[0] + r[2] + 1.0
-        }).map(|(k, _)| k).filter(|k| *k != Key::Separator && *k != Key::Empty)
+        }).map(|(k, _)| k).filter(|k| !matches!(k, Key::Separator | Key::Divider | Key::Empty))
     }
 
     /// Outside the app strip, the droplet takes the width of what is under `p` (a widget, Start), as it does over an app
@@ -1365,13 +1410,32 @@ impl Dock {
         (if *dim { 0.2 } else { 1.0 }, Some((*due - now).as_secs_f32()))
     }
 
+    /// Put the icons in their places: the saved order, the open ones past the divider.
+    fn arrange(&mut self, list: Vec<AppEntry>, max: usize) {
+        let mut apps = drag::order_apps(list, &self.settings.app_order, max);
+        self.home = apps.iter().map(|a| a.id.clone()).collect();
+        self.shelf = if self.settings.split_open_apps { drag::split_open(&mut apps) } else { apps.len() };
+        self.apps = apps;
+    }
+
+    /// The icons on the same side of the divider as `i`.
+    fn side_of(&self, i: usize) -> std::ops::Range<usize> {
+        if i < self.shelf { 0..self.shelf } else { self.shelf..self.apps.len() }
+    }
+
     /// Apply a fresh app list (saved order first); returns the icon keys the loader must fetch.
     pub fn set_apps(&mut self, list: Vec<AppEntry>) -> Vec<String> {
         if self.drag.is_some() {
             self.pending = Some(list);
             return Vec::new();
         }
-        self.apps = drag::order_apps(list, &self.settings.app_order, self.settings.apps_max as usize);
+        let before = std::mem::take(&mut self.apps);
+        self.arrange(list, self.settings.apps_max as usize);
+        // More icons than the bar has room for: the app just opened is shown, at the end of the strip.
+        let opened = |apps: &[AppEntry], id: &str| apps.iter().any(|a| a.id == id && a.opened.is_some());
+        if self.shelf < self.apps.len() && !before.is_empty() && self.apps.last().is_some_and(|a| a.is_active && !opened(&before, &a.id)) {
+            self.scroll[0] = f32::MAX;
+        }
         // The user's own pictures replace the app icons (`media:` keys, loaded like the others).
         for a in &mut self.apps {
             if let Some(name) = self.settings.app_icons.get(&a.id) {
@@ -1402,7 +1466,8 @@ impl Dock {
         let alive = |p: &serde_json::Value| p.get("path").and_then(|v| v.as_str()).is_some_and(lucent_core::win32::apps_enum::target_alive);
         let pins: Vec<serde_json::Value> = match &self.start_list {
             Some(list) => list.iter().filter(|p| alive(p)).cloned().collect(),
-            None => self.apps.iter().filter_map(|a| a.pinned_path.as_ref().map(|p| serde_json::json!({ "name": a.name, "path": p, "iconKey": a.icon_key }))).collect(),
+            // In the saved order: opening an app does not move its tile.
+            None => self.home.iter().filter_map(|id| self.apps.iter().find(|a| a.id == *id)).filter_map(|a| a.pinned_path.as_ref().map(|p| serde_json::json!({ "name": a.name, "path": p, "iconKey": a.icon_key }))).collect(),
         };
         self.start_pins = pins.iter().filter_map(|p| p.get("path").and_then(|v| v.as_str()).map(str::to_string)).collect();
         self.widgets.data.apply("dock:pins", serde_json::Value::Array(pins));
@@ -1435,7 +1500,7 @@ impl Dock {
         let keep = [2.0 * layout::slot_width(&self.size), 120.0];
         for k in 0..2 {
             let in_k = |n: Node| match (k, n) {
-                (0, Node::App(_)) => true,
+                (0, Node::App(_) | Node::Divider) => true,
                 (1, Node::Widget(idx)) => widget_run.contains(&idx),
                 _ => false,
             };
@@ -1553,9 +1618,14 @@ impl Dock {
 
     /// Where the dragged app would land.
     fn drag_target(&self) -> Option<(usize, usize)> {
-        let d = self.drag.as_ref()?;
+        self.drag.as_ref().map(|d| (d.from, self.app_target(d)))
+    }
+
+    /// The place `d` would drop its icon at: past the divider, the nearest one on the icon's own side.
+    fn app_target(&self, d: &Drag) -> usize {
         let centers: Vec<f32> = (0..self.apps.len()).map(|i| self.layout.get(Node::App(i)).map_or(0.0, |p| p.x + p.w / 2.0 - self.layout.width / 2.0)).collect();
-        Some((d.from, drag::target(&centers, d.from, d.x - d.grab, self.rtl())))
+        let side = self.side_of(d.from);
+        drag::target(&centers, d.from, d.x - d.grab, self.rtl()).min(side.end.saturating_sub(1)).max(side.start)
     }
 
     /// Advance the animations by `dt` seconds and build the frame. `s`: CSS -> physical px.
@@ -1631,7 +1701,7 @@ impl Dock {
         let start_w = if self.side() { 1.0 } else { self.settings.start_button_width as f32 };
         let mut moving = false;
         if self.settings.auto_balance_search && !self.side() {
-            let apps_pos = strip.iter().position(|e| matches!(e, Strip::Apps(_)));
+            let apps_pos = strip.iter().position(|e| matches!(e, Strip::Apps(..)));
             let search_pos = strip.iter().position(|e| {
                 matches!(e, Strip::Widget(k, _) if self.widgets.items.get(*k).is_some_and(|it| it.widget == "search"))
             });
@@ -1690,7 +1760,7 @@ impl Dock {
         let items = self.layout.items.clone();
         // The open-apps group (centre from the pill centre, width with its gaps) while it is dragged.
         let apps_block = self.adrag.as_ref().and_then(|_| {
-            let span: Vec<_> = items.iter().filter(|p| matches!(p.node, Node::App(_) | Node::Empty | Node::Separator)).collect();
+            let span: Vec<_> = items.iter().filter(|p| matches!(p.node, Node::App(_) | Node::Empty | Node::Divider | Node::Separator)).collect();
             let (l, r) = (span.iter().map(|p| p.x).fold(f32::MAX, f32::min), span.iter().map(|p| p.x + p.w).fold(f32::MIN, f32::max));
             (l < r).then(|| ((l + r) / 2.0 - self.layout.width / 2.0, r - l + 2.0 * self.size.gap + 2.0))
         });
@@ -1703,7 +1773,7 @@ impl Dock {
                 target += a.x - a.start;
                 dragged = true;
             }
-            if let (Some(a), Node::App(_) | Node::Separator | Node::Empty) = (&self.adrag, p.node) {
+            if let (Some(a), Node::App(_) | Node::Divider | Node::Separator | Node::Empty) = (&self.adrag, p.node) {
                 target += a.x - a.start;
                 dragged = true;
             }
@@ -1979,6 +2049,13 @@ impl Dock {
             let screen = [0.0, 0.0, self.screen.0 * s, self.screen.1 * s];
             f.apply(&mut quads, &mut texts, s, vwin, screen);
             f.apply(&mut p.quads, &mut p.texts, s, vwin, screen);
+            // The divider lies across the column.
+            if let Some([x, y, w, h]) = self.layout.get(Node::Divider).and_then(|n| f.room_at(self.rect_of(&Key::Divider, n.w))) {
+                let mut line = Painter::new(s, self.screen);
+                let len = w * 0.45;
+                line.quad(Quad::new(x + (w - len) / 2.0, y + (h - 1.0) / 2.0, len, 1.0, with_alpha(self.theme.text, DIVIDER_INK)).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
+                quads.append(&mut line.quads);
+            }
         }
         if let Some([x, y, w, h]) = self.pin_marker() {
             p.quad(Quad::new(x, y, w, h, self.theme.accent).radius(1.5));
@@ -2109,6 +2186,14 @@ impl Dock {
         let pill_cy = pill[1] + pill[3] / 2.0;
         let dragged = self.drag.as_ref().map(|d| d.from);
         let mut on_top = Vec::new();
+        if let Some(node) = self.layout.get(Node::Divider) {
+            let r = self.rect_of(&Key::Divider, node.w);
+            let h = r[3] * 0.55;
+            // It makes way with the icons that grow on either side.
+            let at = slots.iter().position(|&(i, _, _)| i == self.shelf).filter(|&at| at > 0 && self.drag.is_none());
+            let shift = at.and_then(|at| Some((self.motion.get(at - 1)?, self.motion.get(at)?, slots[at].2))).map_or(0.0, |(a, b, w)| (a.shift + b.shift) / 2.0 + w * (a.scale - b.scale) / 4.0);
+            p.quad(Quad::new(r[0] + shift, r[1] + (r[3] - h) / 2.0, 1.0, h, with_alpha(t.text, DIVIDER_INK)).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
+        }
         for (si, &(i, _, w)) in slots.iter().enumerate() {
             let Some(app) = self.apps.get(i) else { continue };
             let key = Key::App(app.id.clone());
@@ -2900,6 +2985,7 @@ impl Dock {
             }
             Button::Left if self.key_at(p) == press.key => match (press.key?, press.app_click) {
                 (Key::App(id), Some(click)) => self.modified_app_click(id, click, press.at),
+                (Key::App(id), None) if self.slid_under(&id, press.at) => None,
                 (key, _) => self.click(key),
             },
             Button::Left => None,
@@ -2976,23 +3062,42 @@ impl Dock {
         self.menu.take().is_some() || had || flyout || tray
     }
 
+    /// The second click of a double click, on another icon than the first: that one went past the divider meanwhile
+    /// (its app is open) and this one came under the pointer. Nobody meant to click it.
+    fn slid_under(&mut self, id: &str, at: (f32, f32)) -> bool {
+        let now = Instant::now();
+        let last = self.last_click.replace((id.to_string(), at, now));
+        last.is_some_and(|(was, p, t)| was != id && now.duration_since(t) <= DOUBLE_CLICK && (p.0 - at.0).abs().max((p.1 - at.1).abs()) <= 4.0)
+    }
+
     fn drop_drag(&mut self, d: Drag) -> Option<Command> {
-        let to = drag::target(
-            &(0..self.apps.len()).map(|i| self.layout.get(Node::App(i)).map_or(0.0, |p| p.x + p.w / 2.0 - self.layout.width / 2.0)).collect::<Vec<_>>(),
-            d.from,
-            d.x - d.grab,
-            self.rtl(),
-        );
-        let ids: Vec<String> = self.apps.iter().map(|a| a.id.clone()).collect();
-        let mut order = drag::move_id(&ids, d.from, to);
-        self.preserve_tray_slots(&mut order);
-        self.settings.app_order = order.clone();
+        let (from, to) = (d.from, self.app_target(&d));
+        let side = self.side_of(from);
+        let shown: Vec<String> = self.apps.get(side.clone())?.iter().map(|a| a.id.clone()).collect();
+        let (from, to) = (from - side.start, to - side.start);
+        let mut pending = self.pending.take();
+        let command = if from == to {
+            None
+        } else if side.start < self.shelf {
+            let mut order = drag::move_shown(&self.home, &shown, from, to);
+            self.preserve_tray_slots(&mut order);
+            self.settings.app_order = order.clone();
+            Some(Command::SaveOrder(order))
+        } else {
+            // Not an order to save: these apps go back to their pinned places once closed.
+            let order = drag::move_id(&shown, from, to);
+            drag::rank_open(&mut self.apps, &order);
+            if let Some(list) = &mut pending {
+                drag::rank_open(list, &order);
+            }
+            Some(Command::OpenOrder(order))
+        };
         let apps = std::mem::take(&mut self.apps);
-        self.apps = drag::order_apps(apps, &order, 0);
-        if let Some(list) = self.pending.take() {
+        self.arrange(apps, 0);
+        if let Some(list) = pending {
             self.set_apps(list);
         }
-        (to != d.from).then_some(Command::SaveOrder(order))
+        command
     }
 
     fn click(&mut self, key: Key) -> Option<Command> {
@@ -3006,7 +3111,7 @@ impl Dock {
             }
             Key::Desktop => Some(Command::ShowDesktop),
             // Widgets answer their own clicks (immediate mode, next frame).
-            Key::Empty | Key::Separator | Key::Widget(_) => None,
+            Key::Empty | Key::Separator | Key::Divider | Key::Widget(_) => None,
         }
     }
 
@@ -3476,6 +3581,7 @@ pub fn body_of(settings: &Settings, live_ok: bool) -> Body {
 mod tests {
     use super::*;
     use lucent_core::win32::apps_enum::AppWindow;
+    mod open_side;
     mod tray_drag;
 
     struct Fixed;
@@ -3498,6 +3604,7 @@ mod tests {
             launch_path: Some(format!("{id}.lnk")),
             windows: windows.iter().map(|&(hwnd, is_active, is_minimized)| AppWindow { hwnd, title: String::new(), is_minimized, is_active }).collect(),
             is_active: windows.iter().any(|w| w.1),
+            opened: None,
         }
     }
 

@@ -67,6 +67,8 @@ pub struct AppEntry {
     pub launch_path: Option<String>,
     pub windows: Vec<AppWindow>,
     pub is_active: bool,
+    /// Its place among the open apps, in the order they were opened (or dragged to). None: it is not open.
+    pub opened: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,8 +104,21 @@ pub struct Pin {
 
 /// None until loaded from SQLite or seeded once from the Windows taskbar pins.
 static PINS: Lazy<Mutex<Option<Vec<Pin>>>> = Lazy::new(|| Mutex::new(None));
-/// Unpinned app keys in the order they first appeared, so focus (EnumWindows z-order) never reorders the dock.
-static LAUNCH_ORDER: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// The open apps in the order they were opened, so focus (EnumWindows z-order) never reorders the dock.
+static OPEN_APPS: Lazy<Mutex<Vec<OpenApp>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// An app that was just started keeps its place this long without a window: between a splash screen and the main window
+/// its icon would go back among the pins and come again.
+const START_GAP: Duration = Duration::from_millis(1500);
+/// How long after its first window an app is still « just started ».
+const STARTING: Duration = Duration::from_secs(10);
+
+struct OpenApp {
+    id: String,
+    windows: Vec<i64>,
+    since: Instant,
+    /// No window any more since then.
+    gone: Option<Instant>,
+}
 
 pub fn set_pins(pins: Vec<Pin>) {
     *PINS.lock() = Some(pins);
@@ -713,16 +728,55 @@ fn version_description(exe: &str) -> Option<String> {
     None
 }
 
-/// Pinned shortcuts first (with any matching running windows), then unpinned running apps grouped by exe.
-/// Sorts `groups` by first appearance: closed apps leave `order`, new ones join at the end.
-fn stable_order<T>(order: &mut Vec<String>, groups: &mut [(String, T)]) {
-    order.retain(|k| groups.iter().any(|(g, _)| g == k));
-    for (k, _) in groups.iter() {
-        if !order.contains(k) {
-            order.push(k.clone());
+/// Gives every app in `apps` its place among the open ones: closed apps leave `open`, new ones join at the end, several
+/// new ones at once (the dock just started) by when they were `started`.
+fn track_open(open: &mut Vec<OpenApp>, apps: &mut [AppEntry], started: impl Fn(&AppEntry) -> u64, now: Instant) {
+    // An app that is pinned or unpinned gets another id and keeps its windows, so its place too.
+    for i in 0..open.len() {
+        if apps.iter().any(|a| a.id == open[i].id) {
+            continue;
+        }
+        let same = apps.iter().find(|a| a.windows.iter().any(|w| open[i].windows.contains(&w.hwnd)) && !open.iter().any(|o| o.id == a.id));
+        if let Some(id) = same.map(|a| a.id.clone()) {
+            open[i].id = id;
         }
     }
-    groups.sort_by_key(|(k, _)| order.iter().position(|o| o == k));
+    open.retain_mut(|o| {
+        let Some(app) = apps.iter().find(|a| a.id == o.id) else { return false };
+        if app.windows.is_empty() {
+            let gone = *o.gone.get_or_insert(now);
+            return gone.duration_since(o.since) < STARTING && now.duration_since(gone) < START_GAP;
+        }
+        o.windows = app.windows.iter().map(|w| w.hwnd).collect();
+        o.gone = None;
+        true
+    });
+    let mut new: Vec<&AppEntry> = apps.iter().filter(|a| !a.windows.is_empty() && !open.iter().any(|o| o.id == a.id)).collect();
+    if new.len() > 1 {
+        new.sort_by_cached_key(|a| started(a));
+    }
+    open.extend(new.into_iter().map(|a| OpenApp { id: a.id.clone(), windows: a.windows.iter().map(|w| w.hwnd).collect(), since: now, gone: None }));
+    for a in apps {
+        a.opened = open.iter().position(|o| o.id == a.id).map(|n| n as u32);
+    }
+}
+
+/// The apps in `ids` were dragged into this order: they share out the places they had, the other ones keep theirs.
+fn reorder_open(open: &mut Vec<OpenApp>, ids: &[String]) {
+    let places: Vec<usize> = (0..open.len()).filter(|&i| ids.contains(&open[i].id)).collect();
+    let moved: Vec<&String> = ids.iter().filter(|id| open.iter().any(|o| o.id == **id)).collect();
+    let mut placed: Vec<(usize, OpenApp)> = open
+        .drain(..)
+        .enumerate()
+        .map(|(i, o)| (moved.iter().position(|id| **id == o.id).and_then(|n| places.get(n).copied()).unwrap_or(i), o))
+        .collect();
+    placed.sort_by_key(|(place, _)| *place);
+    open.extend(placed.into_iter().map(|(_, o)| o));
+}
+
+/// The open apps were dragged into this order on the dock.
+pub fn set_open_order(ids: &[String]) {
+    reorder_open(&mut OPEN_APPS.lock(), ids);
 }
 
 #[cfg(test)]
@@ -743,31 +797,78 @@ mod alive_tests {
 
 #[cfg(test)]
 mod order_tests {
-    use super::stable_order;
+    use super::*;
 
-    fn keys(g: &[(String, ())]) -> Vec<&str> {
-        g.iter().map(|(k, _)| k.as_str()).collect()
+    /// An app with these windows.
+    fn app(id: &str, windows: &[i64]) -> AppEntry {
+        AppEntry {
+            id: id.into(),
+            name: id.into(),
+            exe_path: None,
+            icon_key: id.into(),
+            pinned_path: None,
+            launch_path: None,
+            windows: windows.iter().map(|&hwnd| AppWindow { hwnd, title: String::new(), is_minimized: false, is_active: false }).collect(),
+            is_active: false,
+            opened: None,
+        }
+    }
+
+    /// The open ones among `apps`, in their order; an app's first window stands for when it was started.
+    fn track(open: &mut Vec<OpenApp>, mut apps: Vec<AppEntry>, now: Instant) -> Vec<String> {
+        track_open(open, &mut apps, |a| a.windows[0].hwnd as u64, now);
+        apps.retain(|a| a.opened.is_some());
+        apps.sort_by_key(|a| a.opened);
+        apps.into_iter().map(|a| a.id).collect()
     }
 
     #[test]
     fn focus_never_reorders_and_new_apps_append() {
-        let mut order = Vec::new();
-        let mut g: Vec<(String, ())> = vec![("a".into(), ()), ("b".into(), ())];
-        stable_order(&mut order, &mut g);
-        assert_eq!(keys(&g), ["a", "b"]);
-        // b focused -> first in z-order; c launched.
-        let mut g: Vec<(String, ())> = vec![("c".into(), ()), ("b".into(), ()), ("a".into(), ())];
-        stable_order(&mut order, &mut g);
-        assert_eq!(keys(&g), ["a", "b", "c"]);
+        let (mut open, now) = (Vec::new(), Instant::now());
+        // Several at once: by when they were started. A pin without a window is not open.
+        assert_eq!(track(&mut open, vec![app("b", &[2]), app("pin", &[]), app("a", &[1])], now), ["a", "b"]);
+        // b focused -> first in z-order; the pin and c opened, one after the other.
+        assert_eq!(track(&mut open, vec![app("b", &[2]), app("pin", &[9]), app("a", &[1])], now), ["a", "b", "pin"]);
+        assert_eq!(track(&mut open, vec![app("c", &[3]), app("b", &[2]), app("pin", &[9]), app("a", &[1])], now), ["a", "b", "pin", "c"]);
         // a closed and reopened -> goes to the end.
-        let mut g: Vec<(String, ())> = vec![("b".into(), ()), ("c".into(), ())];
-        stable_order(&mut order, &mut g);
-        let mut g: Vec<(String, ())> = vec![("a".into(), ()), ("c".into(), ()), ("b".into(), ())];
-        stable_order(&mut order, &mut g);
-        assert_eq!(keys(&g), ["b", "c", "a"]);
+        assert_eq!(track(&mut open, vec![app("b", &[2]), app("pin", &[9]), app("c", &[3])], now), ["b", "pin", "c"]);
+        assert_eq!(track(&mut open, vec![app("a", &[4]), app("c", &[3]), app("pin", &[9]), app("b", &[2])], now), ["b", "pin", "c", "a"]);
+    }
+
+    #[test]
+    fn an_app_keeps_its_place_when_it_is_pinned_or_unpinned() {
+        let (mut open, now) = (Vec::new(), Instant::now());
+        track(&mut open, vec![app(r"c:\a.exe", &[1]), app(r"c:\b.exe", &[2, 3])], now);
+        assert_eq!(track(&mut open, vec![app("A.lnk", &[1]), app(r"c:\b.exe", &[3])], now), ["A.lnk", r"c:\b.exe"]);
+        assert_eq!(track(&mut open, vec![app(r"c:\b.exe", &[3]), app(r"c:\a.exe", &[1])], now), [r"c:\a.exe", r"c:\b.exe"]);
+    }
+
+    #[test]
+    fn a_starting_app_keeps_its_place_between_its_splash_screen_and_its_window() {
+        let (mut open, t0) = (Vec::new(), Instant::now());
+        let at = |ms| t0 + Duration::from_millis(ms);
+        track(&mut open, vec![app("a", &[1]), app("b", &[])], t0);
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[7])], at(1000)), ["a", "b"], "its splash screen");
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[])], at(2000)), ["a", "b"], "nothing for a moment");
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[8])], at(3000)), ["a", "b"], "its window");
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[])], at(4000)), ["a", "b"]);
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[])], at(6000)), ["a"], "it was closed after all");
+        // One that has been open for a while goes back at once.
+        assert_eq!(track(&mut open, vec![app("a", &[]), app("b", &[])], at(60_000)), [""; 0]);
+    }
+
+    #[test]
+    fn open_apps_dragged_into_another_order_share_out_their_places() {
+        let (mut open, now) = (Vec::new(), Instant::now());
+        track(&mut open, vec![app("a", &[1]), app("b", &[2]), app("c", &[3]), app("d", &[4])], now);
+        // « x » closed meanwhile, « b » is not on this dock (the most icons it may show).
+        reorder_open(&mut open, &["d", "x", "a", "c"].map(String::from));
+        assert_eq!(open.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["d", "b", "a", "c"]);
+        assert_eq!(track(&mut open, vec![app("a", &[1]), app("b", &[2]), app("c", &[3]), app("d", &[4]), app("e", &[5])], now), ["d", "b", "a", "c", "e"]);
     }
 }
 
+/// Pinned shortcuts first (with any matching running windows), then unpinned running apps grouped by exe.
 pub fn list_apps() -> Vec<AppEntry> {
     let raw = enumerate_windows();
     let tracked = last_external_foreground();
@@ -807,9 +908,11 @@ pub fn list_apps() -> Vec<AppEntry> {
             pinned_path: Some(pin.target),
             windows,
             is_active,
+            opened: None,
         });
     }
 
+    let pinned = out.len();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, w) in raw.iter().enumerate() {
         if used[i] {
@@ -825,13 +928,6 @@ pub fn list_apps() -> Vec<AppEntry> {
             None => groups.push((key, vec![i])),
         }
     }
-    let mut order = LAUNCH_ORDER.lock();
-    // Several at once: Lucent just started. The order they were launched in, not the one they were last used in.
-    if groups.iter().filter(|(k, _)| !order.contains(k)).count() > 1 {
-        groups.sort_by_cached_key(|(_, windows)| windows.iter().filter_map(|&i| process_started(window_pid(raw[i].hwnd))).min().unwrap_or(u64::MAX));
-    }
-    stable_order(&mut order, &mut groups);
-    drop(order);
     for (key, indices) in groups {
         let first = &raw[indices[0]];
         let windows: Vec<AppWindow> = indices.iter().map(|&i| to_window(&raw[i])).collect();
@@ -860,8 +956,12 @@ pub fn list_apps() -> Vec<AppEntry> {
                 },
             ),
         };
-        out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active });
+        out.push(AppEntry { id: key, name, exe_path, icon_key, pinned_path: None, launch_path, windows, is_active, opened: None });
     }
+    let hwnd = |w: &AppWindow| HWND(w.hwnd as isize as *mut core::ffi::c_void);
+    let started = |a: &AppEntry| a.windows.iter().filter_map(|w| process_started(window_pid(hwnd(w)))).min().unwrap_or(u64::MAX);
+    track_open(&mut OPEN_APPS.lock(), &mut out, started, Instant::now());
+    out[pinned..].sort_by_key(|a| a.opened);
     out
 }
 

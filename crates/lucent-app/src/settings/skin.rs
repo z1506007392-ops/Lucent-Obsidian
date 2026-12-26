@@ -521,7 +521,9 @@ fn bar(ui: &mut Ui, sky: [f32; 4], lang: Lang, s: &Settings, id: &str, night: bo
     let (mark_w, tile, gap) = (h * 0.62, h * 0.56, 6.0);
     // A narrow window leaves the clock out rather than running off the picture.
     let mut apps = if half { 4 } else { 6 };
-    let width = |apps: usize, clock: bool| 22.0 + mark_w + gap + 7.0 + apps as f32 * (tile + gap) + if clock { gap + 7.0 + tw } else { 0.0 };
+    // The open apps past their divider: the last half of the icons.
+    let split = |apps: usize| if s.split_open_apps && apps > 1 { apps - apps / 2 } else { apps };
+    let width = |apps: usize, clock: bool| 22.0 + mark_w + gap + 7.0 + apps as f32 * (tile + gap) + if split(apps) < apps { gap + 7.0 } else { 0.0 } + if clock { gap + 7.0 + tw } else { 0.0 };
     let clock = width(3, true) <= sky[2] - 16.0;
     while apps > 1 && width(apps, clock) > sky[2] - 16.0 {
         apps -= 1;
@@ -544,10 +546,16 @@ fn bar(ui: &mut Ui, sky: [f32; 4], lang: Lang, s: &Settings, id: &str, night: bo
         sep(ui, x);
     }
     x += 7.0 + gap;
+    let first_open = split(apps);
     for i in 0..apps {
-        let dim = if i > 2 && s.dim_minimized { s.minimized_opacity as f32 } else { 1.0 };
+        let (open, minimized) = if first_open < apps { (i >= first_open, i > first_open && i + 1 == apps) } else { (i < 2, i > 2) };
+        if i == first_open {
+            sep(ui, x);
+            x += 7.0 + gap;
+        }
+        let dim = if minimized && s.dim_minimized { s.minimized_opacity as f32 } else { 1.0 };
         app(ui, i, [x, cy - tile / 2.0, tile, tile], dim);
-        if i < 2 {
+        if open {
             ui.quad(Quad::new(x + tile / 2.0 - 2.0, (cy + tile / 2.0 + 2.0).min(r[1] + h - 5.0), 4.0, 4.0, theme::hex(&s.accent).unwrap_or(WHITE)).radius(2.0));
         }
         x += tile + gap;
