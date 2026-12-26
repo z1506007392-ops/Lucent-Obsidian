@@ -64,7 +64,7 @@ def pic(im, n):
     for i in range(0, len(t), 8000): print("PIC", n, t[i:i+8000])
 def shot(p, n, box=None):
     im = ImageGrab.grab(); w, h = im.size
-    pic(im.crop(box or (w // 2 - 480, h - 190, w // 2 + 480, h)), n)
+    pic(im.crop(box or (w // 2 - 560, h - 230, w // 2 + 560, h)), n)
 def away(): u.SetCursorPos(30, 300)
 def down(): u.mouse_event(2, 0, 0, 0, 0)
 def up(): u.mouse_event(4, 0, 0, 0, 0)
@@ -86,9 +86,17 @@ def small():
 
 u.SystemParametersInfoW(0x1043, 0, ctypes.c_void_p(1), 3)
 wallpaper(); screen(1920, 1080); time.sleep(1); close_all()
+# The build machine's own console is not part of the picture.
+@ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+def console(h, _):
+    b = ctypes.create_unicode_buffer(64); u.GetClassNameW(h, b, 64)
+    if b.value in ("CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass", "CabinetWClass") or (b.value == "#32770" and u.IsWindowVisible(h)): u.ShowWindow(h, 0); print("OUT hidden", b.value)
+    return True
+u.EnumWindows(console, 0); time.sleep(0.5)
 FULL = [("apps", "auto"), ("hidden-tray", "auto"), ("clock", "1x1")]
 NOTE = dict(PINS)["记事本"]
 if part == "pictures":
+    print("OUT scale", u.SystemParametersInfoW(0x009F, 2, None, 1)); time.sleep(3)
     for name, st in (("on", {}), ("off", {"splitOpenApps": False})):
         close_all(); setup(FULL, **st); p = start(); away(); time.sleep(1)
         if name == "on": shot(p, "nothing-open")
@@ -132,10 +140,11 @@ elif part == "edges":
     setup(FULL, position="left"); p = start(); op(NOTE); op(LOOSE); small(); away(); time.sleep(1.5); w, h = ImageGrab.grab().size; shot(p, "side", (0, h // 2 - 330, 260, h // 2 + 330)); stop(p); close_all()
     pins = PINS + keep; print("OUT crowded:", len(pins)); setup(FULL, pins=pins, size="large"); p = start(); away(); time.sleep(1); im = ImageGrab.grab(); pic(im.crop((0, h - 170, w, h)), "crowded-0")
     op(NOTE); u.SetWindowPos(u.GetForegroundWindow(), 0, 200, 60, 900, 500, 0x4); time.sleep(1.5); im = ImageGrab.grab(); pic(im.crop((0, h - 170, w, h)), "crowded-1"); stop(p); close_all()
-    setup(FULL); p = start("--open-settings", "dock"); time.sleep(2); pic(ImageGrab.grab(), "settings"); stop(p)
+    setup(FULL); p = start("--open-settings", "dock"); time.sleep(2); click(968, 255); time.sleep(2); pic(ImageGrab.grab((440, 160, 1480, 870)), "settings"); stop(p)
+    p = start("--open-settings", "appearance"); time.sleep(2); pic(ImageGrab.grab((440, 160, 1480, 870)), "appearance"); stop(p)
 elif part == "cost":
-    for name, st in (("on", {}), ("off", {"splitOpenApps": False})):
+    for name, st in (("off", {"splitOpenApps": False}), ("on", {}), ("off", {"splitOpenApps": False}), ("on", {})):
         close_all(); setup(FULL, theme="beige", **st); p = start(live=False); op(NOTE); op(LOOSE); small(); away(); time.sleep(4)
-        q = psutil.Process(p.pid); a = sum(q.cpu_times()[:2]); time.sleep(20); b = sum(q.cpu_times()[:2])
-        print("OUT cost", name, "CPU s in 20 s:", round(b - a, 3), "memory MB:", round(q.memory_info().rss / 2**20, 1), "private:", round(q.memory_info().private / 2**20, 1)); stop(p)
+        q = psutil.Process(p.pid); a = sum(q.cpu_times()[:2]); time.sleep(15); b = sum(q.cpu_times()[:2])
+        print("OUT cost", name, "CPU s in 15 s:", round(b - a, 3), "memory MB:", round(q.memory_info().rss / 2**20, 1), "private:", round(q.memory_info().private / 2**20, 1)); stop(p)
 print("OUT", open("stderr.txt").read()[-1500:])
