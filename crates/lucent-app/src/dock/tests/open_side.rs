@@ -281,21 +281,18 @@ fn the_preview_stays_over_its_icon_when_the_apps_before_it_close() {
 }
 
 #[test]
-fn the_name_label_comes_back_after_the_icons_have_moved() {
+fn the_name_shown_is_the_icon_under_the_pointer_after_they_have_moved() {
     let mut d = split_dock(vec![at("a", None), at("b", None), at("c", None)]);
+    // Windows' animation effects off: no names either.
+    let name = |id: &str| (!crate::motion::reduced()).then(|| id.to_string());
     let p = centre(&d, "b");
     d.pointer_move(p);
     settle(&mut d);
-    assert_eq!(d.label_app.as_deref(), Some("b"));
+    assert_eq!((d.key_at(p), d.label_app.clone()), (Some(Key::App("b".into())), name("b")));
+    // « a » leaves for the other side and « b » takes its place: « c » is under the pointer, which has not moved.
     d.set_apps(vec![at("a", Some(0)), at("b", None), at("c", None)]);
     settle(&mut d);
-    d.pointer_move(centre(&d, "a"));
-    d.widgets.close();
-    for _ in 0..3 {
-        d.frame(0.1, &mut Fixed, 1.0);
-        d.close_preview();
-    }
-    assert_eq!(d.best.map(|b| d.apps[d.layout.slots()[b].0].id.as_str()), Some("a"));
+    assert_eq!((d.key_at(p), d.label_app.clone()), (Some(Key::App("c".into())), name("c")));
 }
 
 #[test]
