@@ -5,22 +5,29 @@ on:
 permissions:
   contents: read
 jobs:
-  drag:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { cache-directories: C:/BuildCache/lucent-optimized, cache-on-failure: true }
+      - run: |
+          cargo build --release -p lucent-app
+          Copy-Item C:/BuildCache/lucent-optimized/release/airybar.exe C:/airybar-preview.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: exe, path: C:/airybar-preview.exe }
+  look:
+    needs: build
     runs-on: windows-latest
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { name: final, ref: fix/drag-outline }
+      matrix: { part: [pictures, clicks, edges, cost] }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { ref: "${{ matrix.ref }}", path: src }
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with: { name: exe, path: C:/preview }
       - run: |
           python -m pip install -q psutil pillow
-          cd src; cargo build --release -p lucent-app; cd ..
-          Copy-Item C:/BuildCache/lucent-optimized/release/airybar.exe C:/airybar-preview.exe
-      - uses: actions/upload-artifact@v4
-        with: { name: "exe-${{ matrix.name }}", path: C:/airybar-preview.exe }
-      - run: python measure/drag.py C:/airybar-preview.exe ${{ matrix.name }}
+          $env:PYTHONIOENCODING = "utf-8"
+          python measure/open_side.py C:/preview/airybar-preview.exe ${{ matrix.part }}
