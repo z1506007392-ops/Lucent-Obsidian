@@ -125,14 +125,21 @@ elif part == "clicks":
     a = fg(); click(place(n - 1, n - 1, n), y); time.sleep(1.5); print("OUT in front:", a, "after a click past the divider:", fg()); away(); time.sleep(1.5); shot(p, "c2-minimized")
     # The pins dragged while it is open: the first one after the second.
     x0, x1 = place(0, n - 1, n), place(1, n - 1, n) + 12
-    u.SetCursorPos(int(x0), y); time.sleep(0.3); down()
+    u.SetCursorPos(int(x0), y); time.sleep(0.8); down(); time.sleep(0.8)
     for i in range(1, 16): u.SetCursorPos(int(x0 + (x1 - x0) * i / 15), y); time.sleep(0.03)
     time.sleep(0.3); shot(p, "c3-dragging"); up(); time.sleep(1.5); away(); time.sleep(1); shot(p, "c4-dragged"); print("OUT saved order:", saved(), "pins were", names)
     # A pin let go past the divider stays before it.
     x0, x1 = place(0, n - 1, n), place(n - 1, n - 1, n) + 30
-    u.SetCursorPos(int(x0), y); time.sleep(0.3); down()
+    u.SetCursorPos(int(x0), y); time.sleep(0.8); down(); time.sleep(0.8)
     for i in range(1, 16): u.SetCursorPos(int(x0 + (x1 - x0) * i / 15), y); time.sleep(0.03)
     time.sleep(0.3); up(); time.sleep(1.5); away(); time.sleep(1); shot(p, "c5-across"); print("OUT saved order:", saved())
+    # Two open apps change places, a third one opened then comes last, and nothing of it is saved.
+    before = saved(); op(LOOSE); small(); away(); time.sleep(1.5); shot(p, "d0")
+    x0, x1 = place(n - 1, n - 1, n + 1), place(n, n - 1, n + 1) + 12
+    u.SetCursorPos(int(x0), y); time.sleep(0.8); down(); time.sleep(0.8)
+    for i in range(1, 16): u.SetCursorPos(int(x0 + (x1 - x0) * i / 15), y); time.sleep(0.03)
+    time.sleep(0.3); up(); time.sleep(1.5); away(); time.sleep(1.5); shot(p, "d1-swapped")
+    op(dict(PINS)["7-Zip"]); small(); away(); time.sleep(1.5); shot(p, "d2-third"); print("OUT order saved meanwhile:", saved() != before)
     subprocess.run(["taskkill", "/f", "/im", "notepad.exe"], capture_output=True); time.sleep(2.5); shot(p, "c6-closed"); stop(p)
 elif part == "edges":
     many = [(f"App {i}", p) for i, p in enumerate(sorted(str(q) for q in pathlib.Path(W, "System32").glob("*.exe")))]
