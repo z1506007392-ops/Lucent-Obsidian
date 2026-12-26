@@ -227,8 +227,10 @@ impl Panel {
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 self.drag = None;
                 // The last spot: the button can come up before the last move is handled.
-                if *state == ElementState::Released {
-                    self.follow(d, window_drag::message_cursor());
+                if *state == ElementState::Released && !d.over {
+                    let c = window_drag::message_cursor();
+                    self.follow(d, c);
+                    self.go((window_drag::let_go(c, self.pos, overlay::work_top), self.scale));
                 }
                 *state == ElementState::Released
             }

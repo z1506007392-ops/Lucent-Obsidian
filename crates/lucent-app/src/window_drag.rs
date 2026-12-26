@@ -43,6 +43,16 @@ pub fn follow(cursor: (i32, i32), grab: (f64, f64), at: (i32, i32), scale: f64, 
     (along.unwrap_or(at), scale)
 }
 
+/// The card let go at `pos` by the mouse at `cursor`: its top comes back under the top of the screen when it is above
+/// every screen, where its title and its close button could no longer be reached. `top_of`: the top of the work area of
+/// the screen with a point, None between or beside the screens. Pure.
+pub fn let_go(cursor: (i32, i32), pos: (i32, i32), top_of: impl Fn((i32, i32)) -> Option<i32>) -> (i32, i32) {
+    match (top_of((cursor.0, pos.1)), top_of(cursor)) {
+        (None, Some(top)) if pos.1 < top => (pos.0, top),
+        _ => pos,
+    }
+}
+
 /// Where the mouse was at the message being handled: a quick one is already farther by now.
 pub fn message_cursor() -> (i32, i32) {
     let p = unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessagePos() };
@@ -133,6 +143,19 @@ mod tests {
                 assert!(seen.iter().chain(&back).all(|&(p, s)| screens((1.0, right))(rect(p, s)) == s));
             }
         }
+    }
+
+    #[test]
+    fn let_go_above_the_screen_its_top_comes_back() {
+        // One 1920 × 1080 screen, its work area 40 px down.
+        let one = |(x, y): (i32, i32)| ((0..1920).contains(&x) && (0..1080).contains(&y)).then_some(40);
+        assert_eq!(let_go((300, 2), (100, -560), one), (100, 40));
+        assert_eq!(let_go((300, 700), (100, 500), one), (100, 500));
+        // Under the bar at the top, it was put there.
+        assert_eq!(let_go((300, 60), (100, 10), one), (100, 10));
+        // Partly on a screen above.
+        let two = |(x, y): (i32, i32)| one((x, y)).or(((0..1920).contains(&x) && (-1080..0).contains(&y)).then_some(-1080));
+        assert_eq!(let_go((300, 2), (100, -560), two), (100, -560));
     }
 
     #[test]
