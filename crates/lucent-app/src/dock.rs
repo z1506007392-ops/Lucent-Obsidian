@@ -517,6 +517,8 @@ fn approach(v: &mut f32, target: f32, k: f32, eps: f32) -> bool {
 const SEP_GRAB: f32 = 7.0;
 /// What the divider between the apps takes of a side bar's column, besides the gaps around it (CSS px).
 const DIVIDER_ROOM: f32 = 5.0;
+/// How strongly it is drawn: it parts two groups of icons, so it shows more than the line after the apps.
+const DIVIDER_INK: f32 = 0.32;
 /// Two clicks this close in time at the same spot are one double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
@@ -2051,7 +2053,7 @@ impl Dock {
             if let Some([x, y, w, h]) = self.layout.get(Node::Divider).and_then(|n| f.room_at(self.rect_of(&Key::Divider, n.w))) {
                 let mut line = Painter::new(s, self.screen);
                 let len = w * 0.45;
-                line.quad(Quad::new(x + (w - len) / 2.0, y + (h - 1.0) / 2.0, len, 1.0, self.theme.track).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
+                line.quad(Quad::new(x + (w - len) / 2.0, y + (h - 1.0) / 2.0, len, 1.0, with_alpha(self.theme.text, DIVIDER_INK)).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
                 quads.append(&mut line.quads);
             }
         }
@@ -2190,7 +2192,7 @@ impl Dock {
             // It makes way with the icons that grow on either side.
             let at = slots.iter().position(|&(i, _, _)| i == self.shelf).filter(|&at| at > 0 && self.drag.is_none());
             let shift = at.and_then(|at| Some((self.motion.get(at - 1)?, self.motion.get(at)?, slots[at].2))).map_or(0.0, |(a, b, w)| (a.shift + b.shift) / 2.0 + w * (a.scale - b.scale) / 4.0);
-            p.quad(Quad::new(r[0] + shift, r[1] + (r[3] - h) / 2.0, 1.0, h, t.track).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
+            p.quad(Quad::new(r[0] + shift, r[1] + (r[3] - h) / 2.0, 1.0, h, with_alpha(t.text, DIVIDER_INK)).opacity(self.alpha.get(&Key::Divider).copied().unwrap_or(1.0)));
         }
         for (si, &(i, _, w)) in slots.iter().enumerate() {
             let Some(app) = self.apps.get(i) else { continue };
