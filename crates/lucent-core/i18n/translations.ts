@@ -185,6 +185,7 @@ const en = {
 
   // ------------------------------------------------------------ widget catalog
 
+  "category.All": "All",
   "category.Apps": "Apps",
 
   "category.Productivity": "Productivity",

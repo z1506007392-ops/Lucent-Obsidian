@@ -833,6 +833,7 @@ fn build() -> Table {
     b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).sub().when(|s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode));
 
     b.sec(En("App icons"), None);
+    b.row(K("settings.splitOpenApps"), Some("settings.splitOpenAppsHint"), toggle!(split_open_apps));
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
@@ -1379,6 +1380,9 @@ impl SettingsPanel {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
         // Windows went light or dark: this window may follow it.
         if matches!(event, WindowEvent::ThemeChanged(_)) {
             return self.panel.redraw();
@@ -1390,7 +1394,7 @@ impl SettingsPanel {
             // Every empty spot moves it too (the title, the gaps, the sidebar below the pages).
             let empty = !self.st.hot.iter().any(|&r| inside(r, c));
             if rim || empty || inside(self.st.grip, c) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }

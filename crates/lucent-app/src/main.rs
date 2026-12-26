@@ -46,6 +46,7 @@ mod switcher;
 mod toast;
 mod ui;
 mod widgets;
+mod window_drag;
 mod watch;
 
 use std::collections::{HashMap, HashSet};
@@ -594,7 +595,7 @@ fn run(cmd: Command, wake: Sender<()>) {
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
-            Command::Start(_) | Command::TrayOrder { .. } => Ok(()),
+            Command::Start(_) | Command::TrayOrder { .. } | Command::OpenOrder(_) => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
@@ -1271,6 +1272,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.start_button_round = from.start_button_round;
     to.start_slot = from.start_slot;
     to.apps_max = from.apps_max;
+    to.split_open_apps = from.split_open_apps;
     to.apps_scope = from.apps_scope.clone();
     to.position = from.position.clone();
     to.size = from.size.clone();
@@ -2286,6 +2288,15 @@ impl App {
                 }
                 return;
             }
+            Command::OpenOrder(order) => {
+                apps_enum::set_open_order(order);
+                ui::drag::rank_open(&mut self.apps, order);
+                for (_, bar) in self.bars.iter_mut().enumerate().filter(|(k, _)| *k != i) {
+                    bar.dock.set_apps(self.apps.clone());
+                    bar.redraw();
+                }
+                return;
+            }
             Command::SaveOrder(order) => {
                 // Every dock shows the new order at once.
                 self.settings.app_order = order.clone();
@@ -2993,6 +3004,8 @@ impl App {
                     let extras = n_bars > 1 && new.glass_all_monitors;
                     graphics::configure(Some(bar.hwnd.0 as isize), bar.body == Body::Live, self.options.snapshot || new.capture_visible, extras);
                 }
+                let icons = |s: &Settings| (s.apps_max, s.split_open_apps);
+                let apps = apps || icons(&own) != icons(&bar.dock.settings);
                 bar.dock.apply_settings(own, lang);
                 if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
                     let l = self.layout_of(&self.bars[i].monitor);
@@ -3722,7 +3735,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let Dropped::Files(paths) = what else { return };
-                if let Some(slot) = bar.dock.pin_destination(p) {
+                if let Some(slot) = bar.dock.pin_destination(p).map(|slot| bar.dock.saved_slot(slot)) {
                     let proxy = self.proxy.clone();
                     let _ = std::thread::Builder::new().name("lucent-pin-drop".into()).spawn(move || {
                         let pins: Vec<_> = paths.into_iter().filter_map(apps_enum::dropped_pin).collect();
@@ -4473,7 +4486,7 @@ mod tests {
         let pin = |id: &str| apps_enum::Pin { target: id.into(), name: id.into(), icon_key: id.into(), exe: None };
         let apps = ["c", "a", "b"].map(|id| AppEntry {
             id: id.into(), name: id.into(), exe_path: None, icon_key: id.into(),
-            pinned_path: Some(id.into()), launch_path: Some(id.into()), windows: vec![], is_active: false,
+            pinned_path: Some(id.into()), launch_path: Some(id.into()), windows: vec![], is_active: false, opened: None,
         });
         let saved = ["closed", "c", "x"].map(String::from);
         let incoming = ["x", "X", "A", "y"].map(pin).to_vec();

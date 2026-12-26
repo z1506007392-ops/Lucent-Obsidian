@@ -182,6 +182,8 @@ pub struct Settings {
     pub apps_scope: String,
     /// Dock app icons in this order (app ids); apps not listed follow in their usual order.
     pub app_order: Vec<String>,
+    /// The open apps have the end of the strip to themselves, past a divider: a pinned app moves there while it is open.
+    pub split_open_apps: bool,
     /// How many app icons the dock shows (0 = all).
     pub apps_max: u32,
     /// A lone Windows key press opens Lucent search instead of Start (off by default).
@@ -334,6 +336,7 @@ impl Default for Settings {
             disabled_modules: vec!["network".into()],
             apps_scope: "all".into(),
             app_order: Vec::new(),
+            split_open_apps: true,
             apps_max: 0,
             win_key_search: false,
             alt_tab: true,
@@ -740,6 +743,12 @@ mod tests {
         assert!(Settings::parse(r#"{"showSeconds":true}"#).0.show_seconds);
         // A setting removed since (the wheel volume over app icons) is ignored, the rest still loads.
         assert!(Settings::parse(r#"{"appVolumeStep":2,"showSeconds":true}"#).0.show_seconds);
+    }
+
+    #[test]
+    fn open_apps_have_their_own_side_unless_switched_off() {
+        assert!(Settings::default().split_open_apps && Settings::parse(r#"{"schema":8}"#).0.split_open_apps, "a file without the key too");
+        assert!(!Settings::parse(r#"{"schema":8,"splitOpenApps":false}"#).0.split_open_apps);
     }
 
     #[test]
