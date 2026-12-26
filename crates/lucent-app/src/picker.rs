@@ -186,13 +186,16 @@ impl Picker {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
             // The window that kept the keys beeps at every letter typed in the search.
             if !crate::overlay::has_keyboard(self.panel.hwnd) {
                 crate::overlay::take_foreground(self.panel.hwnd);
             }
             if inside(self.grip, self.panel.input.cursor) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }
@@ -620,6 +623,7 @@ mod tests {
     fn every_widget_and_category_is_translated() {
         let langs = [Lang::En, Lang::Zh];
         for l in langs {
+            assert!(!category(l, "All").is_empty(), "the sidebar's first row has no name in {}", l.code());
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
                     assert!(lucent_core::i18n::ui_dyn(l, &k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());
