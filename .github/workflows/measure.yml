@@ -1,0 +1,25 @@
+name: measure
+on:
+  push:
+    branches: [measure/settings]
+permissions:
+  contents: read
+jobs:
+  drag:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: before, ref: main }
+          - { name: after, ref: fix/drag-outline }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.ref }}", path: src }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          python -m pip install -q psutil pillow
+          cd src; cargo build --release -p lucent-app; cd ..
+          Copy-Item C:/BuildCache/lucent-optimized/release/airybar.exe C:/airybar-preview.exe
+          python measure/drag.py C:/airybar-preview.exe ${{ matrix.name }}
