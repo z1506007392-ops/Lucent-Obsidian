@@ -230,7 +230,9 @@ impl Panel {
                 if *state == ElementState::Released && !d.over {
                     let c = window_drag::message_cursor();
                     self.follow(d, c);
-                    self.go((window_drag::let_go(c, self.pos, overlay::work_top), self.scale));
+                    let r = self.card_screen();
+                    let edge = RECT { bottom: r.top + 1, ..r };
+                    self.go((window_drag::let_go(self.pos, overlay::on_screen(edge), overlay::work_top(c)), self.scale));
                 }
                 *state == ElementState::Released
             }

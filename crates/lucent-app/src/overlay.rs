@@ -247,6 +247,12 @@ pub fn scale_of(r: RECT) -> f64 {
     lucent_core::win32::os::dpi_for_monitor(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }) as f64 / 96.0
 }
 
+/// Whether a screen shows any of `r`.
+pub fn on_screen(r: RECT) -> bool {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+    !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
 /// The top of the work area of the screen `p` is on.
 pub fn work_top(p: (i32, i32)) -> Option<i32> {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
