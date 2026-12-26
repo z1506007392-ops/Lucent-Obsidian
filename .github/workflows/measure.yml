@@ -22,4 +22,6 @@ jobs:
           python -m pip install -q psutil pillow
           cd src; cargo build --release -p lucent-app; cd ..
           Copy-Item C:/BuildCache/lucent-optimized/release/airybar.exe C:/airybar-preview.exe
-          python measure/drag.py C:/airybar-preview.exe ${{ matrix.name }}
+      - uses: actions/upload-artifact@v4
+        with: { name: "exe-${{ matrix.name }}", path: C:/airybar-preview.exe }
+      - run: python measure/drag.py C:/airybar-preview.exe ${{ matrix.name }}

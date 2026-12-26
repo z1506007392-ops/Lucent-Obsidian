@@ -51,7 +51,16 @@ def start(exe, *args):
         for _ in range(60):
             if window(p.pid): break
             time.sleep(0.5)
-        else: print("DRAG no window", CLASS)
+        else:
+            print("DRAG no window", CLASS, "alive", p.poll() is None)
+            @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            def cb(h, _):
+                b = ctypes.create_unicode_buffer(64); u.GetClassNameW(h, b, 64); q = wt.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(q))
+                if q.value == p.pid: print("DRAG   has", b.value, bool(u.IsWindowVisible(h)))
+                return True
+            u.EnumWindows(cb, 0)
+            for l in (data / "airybar.log", data / "lucent.log"):
+                if l.exists(): print("DRAG   log", l.read_text(errors="ignore")[-600:].replace("\n", " | "))
     time.sleep(6)
     return p
 def stop(exe, p):
@@ -91,7 +100,7 @@ def ring(im, box):
 # A light, plain screen behind the window, so that the outline shows.
 import tkinter, threading
 def backdrop():
-    w = tkinter.Tk(); w.overrideredirect(True); w.geometry("1920x1080+0+0"); w.configure(bg="#dfe6ee"); w.mainloop()
+    w = tkinter.Tk(); w.overrideredirect(True); w.geometry("1840x960+40+20"); w.configure(bg="#dfe6ee"); w.mainloop()
 threading.Thread(target=backdrop, daemon=True).start(); time.sleep(2)
 screen(1920, 1080); time.sleep(2)
 WINDOWS = [("settings", "LucentObsidianSettings", ["--open-settings", "appearance"], (163, 603)), ("picker", "LucentObsidianPicker", ["--open-picker"], (60, 59)), ("wizard", "LucentObsidianSetup", ["--setup-wizard"], (95, 53))]
