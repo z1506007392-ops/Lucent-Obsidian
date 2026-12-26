@@ -112,7 +112,10 @@ for on in (0, 1):
         a = rect(h); x, y = a[0] + gx, a[1] + gy; tag = f"DRAG {name} {what} full={on}"
         to(x, y); down(); up(); b = rect(h); print(tag, "click moved it by", (b[0]-a[0], b[1]-a[1]))
         to(x, y); down()
-        for i in range(1, 9): to(x - i * 10, y - i * 5)
+        late = []
+        for i in range(1, 9):
+            u.SetCursorPos(x - i * 10, y - i * 5); time.sleep(0.12); q = rect(h); late.append(abs(q[0] - (a[0] - i * 10)))
+        print(tag, "behind the mouse at each step, px:", late)
         time.sleep(0.5); im = ImageGrab.grab(); m = rect(h); up(); e = rect(h)
         o = (a[0] - 80, a[1] - 40, a[2] - 80, a[3] - 40)
         print(tag, "held: moved by", (m[0]-a[0], m[1]-a[1]), "outline", ring(im, o), "released: moved by", (e[0]-a[0], e[1]-a[1]), "size", (e[2]-e[0], e[3]-e[1]))
