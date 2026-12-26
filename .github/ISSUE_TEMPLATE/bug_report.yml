@@ -7,7 +7,7 @@ body:
     attributes:
       label: Version
       description: Settings, About, the first line, or the installer's file name.
-      placeholder: "1.0.1"
+      placeholder: "1.0.2"
     validations:
       required: true
   - type: input
