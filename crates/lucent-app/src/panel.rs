@@ -232,7 +232,7 @@ impl Panel {
                     self.follow(d, c);
                     let r = self.card_screen();
                     let edge = RECT { bottom: r.top + 1, ..r };
-                    self.go((window_drag::let_go(self.pos, overlay::on_screen(edge), overlay::work_top(c)), self.scale));
+                    self.go((window_drag::let_go(self.pos, overlay::any_screen_shows(edge), overlay::work_top(c)), self.scale));
                 }
                 *state == ElementState::Released
             }

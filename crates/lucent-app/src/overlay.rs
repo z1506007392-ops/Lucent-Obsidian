@@ -248,7 +248,7 @@ pub fn scale_of(r: RECT) -> f64 {
 }
 
 /// Whether a screen shows any of `r`.
-pub fn on_screen(r: RECT) -> bool {
+pub fn any_screen_shows(r: RECT) -> bool {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
     !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
