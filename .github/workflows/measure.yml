@@ -10,5 +10,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { cache-directories: C:/BuildCache/lucent-optimized, cache-on-failure: true }
+      - name: Windows' animations on, as on a PC
+        run: |
+          Add-Type -Name U -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern bool SystemParametersInfo(uint a, uint b, IntPtr c, uint d);'
+          [W.U]::SystemParametersInfo(0x1043, 0, [IntPtr]1, 3)
       - continue-on-error: true
         run: cargo test --workspace --exclude glyphon --no-fail-fast -- --skip control_panel_is_in_the_index
