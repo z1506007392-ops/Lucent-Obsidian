@@ -235,6 +235,18 @@ pub fn place(hwnd: HWND, r: RECT) {
     }
 }
 
+/// Move only: a window that keeps its size.
+pub fn move_to(hwnd: HWND, x: i32, y: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+    let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE) };
+}
+
+/// The scale Windows gives a window with this rect: that of the screen that holds most of it.
+pub fn scale_of(r: RECT) -> f64 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromRect};
+    lucent_core::win32::os::dpi_for_monitor(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }) as f64 / 96.0
+}
+
 /// Where the window really is (physical px): Windows moves top-level windows by itself on a resolution change.
 pub fn actual_rect(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};

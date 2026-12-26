@@ -46,6 +46,7 @@ mod switcher;
 mod toast;
 mod ui;
 mod widgets;
+mod window_drag;
 mod watch;
 
 use std::collections::{HashMap, HashSet};

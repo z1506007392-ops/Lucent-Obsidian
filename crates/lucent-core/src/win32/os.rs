@@ -71,21 +71,26 @@ pub fn dpi_for_window(hwnd: HWND) -> u32 {
         let f = GetProcAddress(user32, s!("GetDpiForWindow"))?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForWindowFn>(f))
     });
-    static GET_DPI_FOR_MONITOR: Lazy<Option<GetDpiForMonitorFn>> = Lazy::new(|| unsafe {
-        // System32 only: never a shcore.dll planted next to the exe.
-        let shcore = GetModuleHandleW(w!("shcore.dll")).or_else(|_| LoadLibraryExW(w!("shcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)).ok()?;
-        let f = GetProcAddress(shcore, s!("GetDpiForMonitor"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForMonitorFn>(f))
-    });
     if let Some(f) = *GET_DPI_FOR_WINDOW {
         let dpi = unsafe { f(hwnd) };
         if dpi != 0 {
             return dpi;
         }
     }
+    dpi_for_monitor(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// A monitor's DPI (96 when Windows cannot tell).
+pub fn dpi_for_monitor(monitor: HMONITOR) -> u32 {
+    static GET_DPI_FOR_MONITOR: Lazy<Option<GetDpiForMonitorFn>> = Lazy::new(|| unsafe {
+        // System32 only: never a shcore.dll planted next to the exe.
+        let shcore = GetModuleHandleW(w!("shcore.dll")).or_else(|_| LoadLibraryExW(w!("shcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)).ok()?;
+        let f = GetProcAddress(shcore, s!("GetDpiForMonitor"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForMonitorFn>(f))
+    });
     if let Some(f) = *GET_DPI_FOR_MONITOR {
         let (mut x, mut y) = (0u32, 0u32);
-        let ok = unsafe { f(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), EFFECTIVE_DPI, &mut x, &mut y) }.is_ok();
+        let ok = unsafe { f(monitor, EFFECTIVE_DPI, &mut x, &mut y) }.is_ok();
         if ok && x != 0 {
             return x;
         }

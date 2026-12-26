@@ -1379,6 +1379,9 @@ impl SettingsPanel {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
         // Windows went light or dark: this window may follow it.
         if matches!(event, WindowEvent::ThemeChanged(_)) {
             return self.panel.redraw();
@@ -1390,7 +1393,7 @@ impl SettingsPanel {
             // Every empty spot moves it too (the title, the gaps, the sidebar below the pages).
             let empty = !self.st.hot.iter().any(|&r| inside(r, c));
             if rim || empty || inside(self.st.grip, c) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }
