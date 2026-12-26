@@ -623,6 +623,7 @@ mod tests {
     fn every_widget_and_category_is_translated() {
         let langs = [Lang::En, Lang::Zh];
         for l in langs {
+            assert!(!category(l, "All").is_empty(), "the sidebar's first row has no name in {}", l.code());
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
                     assert!(lucent_core::i18n::ui_dyn(l, &k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());

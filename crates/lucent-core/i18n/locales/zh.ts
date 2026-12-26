@@ -169,6 +169,7 @@ export const zh: Dictionary = {
   "setup.fullscreen.label": "应用或游戏全屏时自动隐藏任务栏",
   "setup.fullscreen.hint": "在全屏应用和 Valorant 等无边框游戏中隐藏 Airybar，鼠标快速下移也不会唤出任务栏。",
 
+  "category.All": "全部",
   "category.Apps": "应用",
 
   "category.Productivity": "效率",
