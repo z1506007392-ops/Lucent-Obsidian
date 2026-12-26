@@ -127,7 +127,7 @@ for on in (0, 1):
         print(tag, "Escape while held:", f, g, k, k2)
         if k2 is None: stop(exe, p); continue
         # Released beside the window, at the edge of the screen.
-        f = rect(h); x, y = f[0] + gx, f[1] + gy; to(x, y); down(); u.SetCursorPos(2, 2); time.sleep(0.4); up(); e = rect(h); to(500, 500); print(tag, "to the corner:", (e[0] + gx, e[1] + gy), "stays", rect(h) == e)
+        f = rect(h); x, y = f[0] + gx, f[1] + gy; to(x, y); down(); u.SetCursorPos(2, 2); time.sleep(0.4); i2 = rect(h); print(tag, "held in the corner", i2); up(); e = rect(h); to(500, 500); print(tag, "to the corner:", (e[0] + gx, e[1] + gy), "stays", rect(h) == e)
         # Another window takes the front while it is held.
         f = rect(h); to(f[0] + gx, f[1] + gy); down(); to(f[0] + gx + 40, f[1] + gy + 40); n = subprocess.Popen(["notepad.exe"]); time.sleep(3); print(tag, "after another window opened: held", rect(h)); up(); e = rect(h); to(900, 700); to(950, 720); print(tag, "then released: stays", rect(h) == e, "alive", p.poll() is None); n.kill()
         stop(exe, p)
