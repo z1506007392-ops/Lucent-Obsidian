@@ -214,14 +214,17 @@ impl Panel {
                     self.drag = None;
                     return false;
                 }
-                if let Some(c) = overlay::cursor().filter(|_| !d.over) {
-                    let to = window_drag::follow(c, d.grab, self.pos, self.scale, |p, s| self.window_rect_at(p, s), overlay::scale_of);
-                    self.go(to);
+                if let Some(c) = overlay::cursor() {
+                    self.follow(d, c);
                 }
                 true
             }
             WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
                 self.drag = None;
+                // The last spot: a move that leaves the mouse where it was in the window (which moved too) is not told.
+                if *state == ElementState::Released {
+                    self.follow(d, window_drag::message_cursor());
+                }
                 *state == ElementState::Released
             }
             // Escape puts it back, as in Windows' own move.
@@ -233,6 +236,13 @@ impl Panel {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn follow(&mut self, d: WindowDrag, cursor: (i32, i32)) {
+        if !d.over {
+            let to = window_drag::follow(cursor, d.grab, self.pos, self.scale, |p, s| self.window_rect_at(p, s), overlay::scale_of);
+            self.go(to);
         }
     }
 
