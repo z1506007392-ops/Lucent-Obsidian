@@ -63,11 +63,14 @@ pub fn lucide_key(name: &str) -> String {
     format!("lucide:{name}")
 }
 
+/// Icons of ours on the same 24-unit grid, for what Lucide has no picture of: the bar on its screen.
+const EXTRA: &[(&str, &str)] = &[("bar", r#"<rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M7 16h10"/>"#), ("minus", r#"<path d="M5 12h14"/>"#)];
+
 /// A Lucide icon as one icon layer, every mip level rasterized on its own (white strokes, 2 units wide like the
 /// webview's lucide-react default) so it stays crisp at 13 px as at 200 %. The colour comes from the quad (`mask`).
 pub fn lucide_mips(name: &str) -> Option<Vec<Vec<u8>>> {
     use resvg::{tiny_skia, usvg};
-    let body = super::lucide::ICONS.iter().find(|(n, _)| *n == name)?.1;
+    let body = super::lucide::ICONS.iter().chain(EXTRA).find(|(n, _)| *n == name)?.1;
     let doc = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{body}</svg>"#
     );
@@ -87,6 +90,17 @@ fn fit_square(img: &RgbaImage, n: u32, filter: FilterType) -> RgbaImage {
     let mut level = RgbaImage::new(n, n);
     image::imageops::overlay(&mut level, &fitted, ((n - fitted.width()) / 2) as i64, ((n - fitted.height()) / 2) as i64);
     level
+}
+
+/// One icon layer's mips from a picture already `ICON_SIZE` square and premultiplied.
+pub fn layer_mips(mut img: RgbaImage) -> Vec<Vec<u8>> {
+    let mut mips = Vec::with_capacity(ICON_MIPS as usize);
+    for _ in 1..ICON_MIPS {
+        let next = half(&img);
+        mips.push(std::mem::replace(&mut img, next).into_raw());
+    }
+    mips.push(img.into_raw());
+    mips
 }
 
 pub fn icon_mips(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {

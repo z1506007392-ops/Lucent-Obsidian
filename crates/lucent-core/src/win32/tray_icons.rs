@@ -79,6 +79,8 @@ const STREAM_PATH: usize = 528;
 const ABSENT_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long Quit waits for the windows to close before terminating what is left.
 const QUIT_GRACE: Duration = Duration::from_secs(3);
+/// How long an app gets to start closing before Quit judges that it stays (`quit_step`).
+const QUIT_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -253,24 +255,122 @@ pub fn has_area(r: RECT) -> bool {
     r.right - r.left >= 4 && r.bottom - r.top >= 4
 }
 
-/// What Quit does once the grace period is over.
+/// What Quit does next.
 #[derive(Debug, PartialEq, Eq)]
 pub enum QuitStep {
+    /// Give the app more time.
+    Wait,
     Done,
     /// A visible window survived WM_CLOSE: the app is asking the user something.
     LeaveToUser,
-    /// Only background processes remain.
+    /// Only background processes remain, or the app read WM_CLOSE and stays (it hides in the tray).
     Terminate,
 }
 
-pub fn quit_step(alive_processes: usize, visible_windows: usize) -> QuitStep {
-    if alive_processes == 0 {
+/// What Quit does `elapsed` after WM_CLOSE went to the `posted` windows of the app's processes, `alive` of which
+/// still run, with `visible` main windows on screen. `closing`: a main window that was sent WM_CLOSE is gone, or
+/// every window is. `idle`: the app still answers messages and used next to no processor time lately.
+///
+/// Most tray apps only hide on WM_CLOSE: waiting the whole grace period for them is what made Quit take seconds. An
+/// app that is closing destroys its main window or works; one that answers, idle, with its main windows still there,
+/// has read WM_CLOSE and decided to stay.
+pub fn quit_step(elapsed: Duration, alive: usize, posted: usize, closing: bool, visible: usize, idle: bool) -> QuitStep {
+    if alive == 0 {
         QuitStep::Done
-    } else if visible_windows > 0 {
-        QuitStep::LeaveToUser
+    } else if elapsed >= QUIT_GRACE {
+        if visible > 0 { QuitStep::LeaveToUser } else { QuitStep::Terminate }
+    } else if posted == 0 {
+        // No window to be asked: nothing can close it but ending it.
+        QuitStep::Terminate
+    } else if elapsed < QUIT_SETTLE || visible > 0 || closing || !idle {
+        QuitStep::Wait
     } else {
         QuitStep::Terminate
     }
+}
+
+/// Is the app on its way out? Every window of it is gone, or a main window it was asked to close (`asked`: window,
+/// process) is gone while its process still runs. A helper process that already ended says nothing about the rest.
+fn is_closing(asked: &[(isize, u32)], left: &[isize], alive: &HashSet<u32>) -> bool {
+    left.is_empty() || asked.iter().any(|(hwnd, pid)| alive.contains(pid) && !left.contains(hwnd))
+}
+
+/// A process family used `cpu` of processor time over `span`: closing (saving, cleaning up) or at rest.
+pub fn at_rest(cpu: Duration, span: Duration) -> bool {
+    cpu.as_micros() * 100 <= span.as_micros() * 15
+}
+
+/// The processes Quit ends for an icon of process `owner`: that copy of the program, from its first process of the
+/// program down to every process of the program under it. Another copy that runs on its own (Claude starts Argus a
+/// second time as its MCP server) is left alone.
+fn quit_family(owner: u32, procs: &[Proc]) -> HashSet<u32> {
+    let by = |pid: u32| procs.iter().find(|p| p.pid == pid);
+    let Some(me) = by(owner) else { return HashSet::new() };
+    let mut root = me;
+    for _ in 0..64 {
+        match by(root.parent) {
+            Some(up) if up.exe == me.exe && up.pid != root.pid => root = up,
+            _ => break,
+        }
+    }
+    let mut family = HashSet::from([root.pid]);
+    loop {
+        let before = family.len();
+        for p in procs {
+            if p.exe == me.exe && p.pid != p.parent && family.contains(&p.parent) {
+                family.insert(p.pid);
+            }
+        }
+        if family.len() == before {
+            return family;
+        }
+    }
+}
+
+/// Programs that only run another one (`started_by_app` looks past them).
+const LAUNCH_SHELLS: &[&str] = &["cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe"];
+
+/// Was process `pid` started by another app (not by the user through Explorer, a Run key or a scheduled task)? Claude
+/// runs MCP servers this way, which can be a second copy of a tray app that adds a second, identical icon.
+fn started_by_app(pid: u32, procs: &[Proc]) -> bool {
+    let by = |pid: u32| procs.iter().find(|p| p.pid == pid);
+    let Some(me) = by(pid) else { return false };
+    let windows = std::env::var("SystemRoot").map(|r| format!("{}\\", r.to_ascii_lowercase())).unwrap_or_else(|_| r"c:\windows\".into());
+    let mut parent = by(me.parent);
+    for _ in 0..4 {
+        let Some(p) = parent.filter(|p| p.pid != me.pid) else { return false };
+        let name = p.exe.rsplit('\\').next().unwrap_or(&p.exe);
+        if LAUNCH_SHELLS.contains(&name) {
+            parent = by(p.parent);
+            continue;
+        }
+        // Its own program's process, Windows (Explorer, the task scheduler) or a process that hides its path.
+        return p.exe != me.exe && p.exe.contains('\\') && !p.exe.starts_with(&windows);
+    }
+    false
+}
+
+/// The live icons to leave out of the list: copies of another icon (same program, same picture, same tooltip).
+/// * In one process, the app added the icon again (some answer « the taskbar is new » with a new icon and keep the old
+///   one): the newest stays, the one the app now changes.
+/// * In two processes, only a copy another app started gives way to one that runs on its own, so two copies the user
+///   opened (two accounts of one chat app) both stay.
+fn copies(icons: &[tray_host::LiveIcon], started_by_app: &mut dyn FnMut(u32) -> bool) -> HashSet<usize> {
+    let same = |a: &tray_host::LiveIcon, b: &tray_host::LiveIcon| !a.hidden && !b.hidden && a.png.is_some() && a.exe == b.exe && a.png == b.png && a.tip == b.tip;
+    let mut out = HashSet::new();
+    for (i, a) in icons.iter().enumerate() {
+        for (j, b) in icons.iter().enumerate() {
+            if i == j || !same(a, b) {
+                continue;
+            }
+            let gives_way = if a.pid == b.pid { j > i } else { started_by_app(a.pid) && !started_by_app(b.pid) };
+            if gives_way {
+                out.insert(i);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Exes (lower-case) the live tray tree showed without an icon, with when that was seen.
@@ -422,10 +522,25 @@ fn read_notify_settings() -> Vec<Entry> {
     out
 }
 
+/// One process of this session (`process_list`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Proc {
+    pub pid: u32,
+    /// The process that started it (it may have ended since, or be another session's).
+    pub parent: u32,
+    /// Lower-cased image path, or the bare file name when the process hides its path (`is_exe`).
+    pub exe: String,
+}
+
 /// (pid, lower-cased image path) of every process of this session: a service's (session 0) never shows a tray icon,
 /// and its old one in the registry made a dead icon in the list (Office Click-to-Run, #92). One that hides its path (a service's program in the user's session,
 /// such as NVIDIA's tray icon) is there under its bare file name: see `is_exe`.
 pub(crate) fn processes() -> Vec<(u32, String)> {
+    process_list().into_iter().map(|p| (p.pid, p.exe)).collect()
+}
+
+/// `processes`, with the process that started each one.
+pub(crate) fn process_list() -> Vec<Proc> {
     let mut out = Vec::new();
     unsafe {
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
@@ -438,7 +553,7 @@ pub(crate) fn processes() -> Vec<(u32, String)> {
                     continue;
                 }
                 let path = apps_enum::process_image_path(entry.th32ProcessID).unwrap_or_else(|| from_wide(&entry.szExeFile));
-                out.push((entry.th32ProcessID, path.to_ascii_lowercase()));
+                out.push(Proc { pid: entry.th32ProcessID, parent: entry.th32ParentProcessID, exe: path.to_ascii_lowercase() });
                 ok = Process32NextW(snap, &mut entry).is_ok();
             }
             let _ = CloseHandle(snap);
@@ -660,7 +775,14 @@ pub fn list() -> Vec<TrayIcon> {
     let mut out = Vec::new();
 
     // First emit live icons tracked directly by `tray_host` so multi-icon apps and live `szTip` tooltips stay intact.
-    for live in tray_host::live_icons() {
+    // A copy of another icon is left out (`copies`); the process tree is read only when two processes show one.
+    let live_icons = tray_host::live_icons();
+    let mut tree: Option<Vec<Proc>> = None;
+    let skipped = copies(&live_icons, &mut |pid| started_by_app(pid, tree.get_or_insert_with(process_list)));
+    for (i, live) in live_icons.into_iter().enumerate() {
+        if skipped.contains(&i) {
+            continue;
+        }
         let lower = live.exe.to_ascii_lowercase();
         if !runs(&running, &lower) || is_shell_owned(&lower) {
             continue;
@@ -683,7 +805,7 @@ pub fn list() -> Vec<TrayIcon> {
                 IconSource::Snapshot => reg.and_then(|r| r.snapshot.as_ref()).map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
         });
-        if !live.clickable && lower != own {
+        if live.needs_ask && lower != own {
             tray_host::ask_again(&pids(&lower));
         }
         looks.extend(reg.and_then(look));
@@ -863,6 +985,8 @@ fn on_uia_thread<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send
 #[derive(Debug, Clone)]
 struct ProcWindow {
     hwnd: HWND,
+    /// Its process, read when it was listed (a window that closed since no longer tells).
+    pid: u32,
     visible: bool,
     iconic: bool,
     /// Not owned by a visible window, not a tool window, titled: what a user calls "the app's
@@ -889,6 +1013,7 @@ fn windows_of(pids: &HashSet<u32>) -> Vec<ProcWindow> {
                 let _ = GetWindowRect(hwnd, &mut r);
                 ctx.out.push(ProcWindow {
                     hwnd,
+                    pid,
                     // One its app keeps cloaked is on no screen.
                     visible: IsWindowVisible(hwnd).as_bool() && !apps_enum::cloaked_by_app(hwnd),
                     iconic: IsIconic(hwnd).as_bool(),
@@ -1079,6 +1204,8 @@ struct Target {
     exe: String,
     pids: HashSet<u32>,
     candidates: Vec<String>,
+    /// The process that added the icon, when the host heard it.
+    owner: Option<u32>,
 }
 
 /// `id`: the icon the user picked; an app with several icons gets the click on that one, not on whichever changed last.
@@ -1194,30 +1321,93 @@ fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// Processor time used so far by these processes.
+fn cpu_time(pids: &HashSet<u32>) -> std::collections::HashMap<u32, Duration> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    let mut out = std::collections::HashMap::new();
+    for pid in pids {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, *pid) {
+                let (mut created, mut exited, mut kernel, mut user) = Default::default();
+                if GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user).is_ok() {
+                    // FILETIME counts 100 ns.
+                    out.insert(*pid, Duration::from_nanos((ticks(kernel) + ticks(user)).saturating_mul(100)));
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    out
+}
+
+/// Processor time the processes still running used between two readings (`cpu_time`). A process that ended meanwhile
+/// is left out, so its past time cannot hide the others' work; one still running without both readings makes it
+/// unknown (`None`), never idle.
+fn cpu_used(before: &std::collections::HashMap<u32, Duration>, after: &std::collections::HashMap<u32, Duration>, alive: &HashSet<u32>) -> Option<Duration> {
+    alive.iter().try_fold(Duration::ZERO, |sum, pid| Some(sum + after.get(pid)?.saturating_sub(*before.get(pid)?)))
+}
+
+/// Every UI thread of these windows answers a message at once (it is not busy closing).
+fn answering(windows: &[ProcWindow]) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL};
+    let mut threads = HashSet::new();
+    windows
+        .iter()
+        .filter(|w| threads.insert(unsafe { GetWindowThreadProcessId(w.hwnd, None) }))
+        .take(8)
+        .all(|w| unsafe { SendMessageTimeoutW(w.hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, None) }.0 != 0)
+}
+
 fn quit_target(t: &Target) -> Result<Outcome, String> {
     let own = std::process::id();
-    let pids: HashSet<u32> = t.pids.iter().copied().filter(|p| *p != own).collect();
+    // The copy of the program whose icon was used; the whole program when that is not known.
+    let family = t.owner.map(|owner| quit_family(owner, &process_list())).filter(|f| !f.is_empty());
+    let pids: HashSet<u32> = family.unwrap_or_else(|| t.pids.clone()).into_iter().filter(|p| *p != own).collect();
     if pids.is_empty() {
         return Err("this app is no longer running".into());
     }
+    let mut posted = 0;
+    // Its main windows that were asked: one of them gone means the app is closing (a nameless helper window that
+    // Windows destroys on WM_CLOSE by itself says nothing).
+    let mut asked = Vec::new();
     for w in windows_of(&pids) {
-        unsafe {
-            let _ = PostMessageW(Some(w.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if unsafe { PostMessageW(Some(w.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+            posted += 1;
+            if w.main_like {
+                asked.push((w.hwnd.0 as isize, w.pid));
+            }
         }
     }
+    const CPU_SPAN: Duration = Duration::from_millis(250);
     let start = Instant::now();
     let mut alive: HashSet<u32> = pids.clone();
-    while start.elapsed() < QUIT_GRACE {
+    let mut sample = (Instant::now(), cpu_time(&alive));
+    let mut idle = false;
+    let step = loop {
         alive.retain(|p| is_alive(*p));
-        if alive.is_empty() {
-            break;
+        let mut windows = if alive.is_empty() { Vec::new() } else { windows_of(&alive) };
+        if !alive.is_empty() && sample.0.elapsed() >= CPU_SPAN {
+            let cpu = cpu_time(&alive);
+            idle = cpu_used(&sample.1, &cpu, &alive).is_some_and(|used| at_rest(used, sample.0.elapsed())) && answering(&windows);
+            sample = (Instant::now(), cpu);
+            // Asking can take a moment: a prompt that came meanwhile counts.
+            windows = windows_of(&alive);
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let visible = windows_of(&alive).iter().filter(|w| w.visible && w.main_like).count();
-    match quit_step(alive.len(), visible) {
+        let visible = windows.iter().filter(|w| w.visible && w.main_like).count();
+        let left: Vec<isize> = windows.iter().map(|w| w.hwnd.0 as isize).collect();
+        let closing = is_closing(&asked, &left, &alive);
+        match quit_step(start.elapsed(), alive.len(), posted, closing, visible, idle) {
+            QuitStep::Wait => std::thread::sleep(Duration::from_millis(50)),
+            step => break step,
+        }
+    };
+    match step {
         QuitStep::Done => Ok(Outcome::Closed),
-        QuitStep::LeaveToUser => Ok(Outcome::StillOpen),
+        QuitStep::Wait | QuitStep::LeaveToUser => Ok(Outcome::StillOpen),
+        // Last look: never end an app under a prompt it just showed.
+        QuitStep::Terminate if windows_of(&alive).iter().any(|w| w.visible && w.main_like) => Ok(Outcome::StillOpen),
         QuitStep::Terminate => {
             let mut denied = 0;
             for pid in &alive {
@@ -1249,12 +1439,13 @@ fn target_by_id(id: &str) -> Result<Target, String> {
         return Ok(Target {
             pids: pids_of(&lower).into_iter().collect(),
             candidates: candidates_for(&live.exe, live.tip.as_deref().unwrap_or("")),
+            owner: Some(live.pid).filter(|p| *p != 0),
             exe: live.exe,
         });
     }
     let e = live_entries().into_iter().find(|e| e.id == id).ok_or_else(|| "this tray app is no longer running".to_string())?;
     let lower = e.exe.to_ascii_lowercase();
-    Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
+    Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), owner: None, exe: e.exe })
 }
 
 /// Open / Settings / Quit for a tray app. lucent's own entry is refused (the dock opens its
@@ -1483,13 +1674,155 @@ mod tests {
 
     #[test]
     fn quit_terminates_only_background_leftovers() {
-        assert_eq!(quit_step(0, 0), QuitStep::Done);
-        // A "save changes?" prompt survived WM_CLOSE: never kill the app under the user's eyes.
-        assert_eq!(quit_step(1, 1), QuitStep::LeaveToUser);
-        assert_eq!(quit_step(3, 0), QuitStep::Terminate);
+        let ms = Duration::from_millis;
+        // (elapsed, alive processes, windows sent WM_CLOSE, closing, visible main windows, idle)
+        assert_eq!(quit_step(ms(50), 0, 2, true, 0, false), QuitStep::Done);
+        // A "save changes?" prompt survived WM_CLOSE: never kill the app under the user's eyes, however long it waits.
+        assert_eq!(quit_step(ms(600), 1, 2, false, 1, true), QuitStep::Wait);
+        assert_eq!(quit_step(QUIT_GRACE, 1, 2, false, 1, true), QuitStep::LeaveToUser);
+        assert_eq!(quit_step(QUIT_GRACE, 3, 2, true, 0, false), QuitStep::Terminate);
         assert_eq!(Action::parse("quit"), Some(Action::Quit));
         assert_eq!(Action::parse("open"), Some(Action::Open));
         assert!(Action::parse("right").is_none());
+    }
+
+    #[test]
+    fn an_app_that_hides_on_close_is_ended_without_the_full_wait() {
+        let ms = Duration::from_millis;
+        // It gets a moment to start closing first.
+        assert_eq!(quit_step(ms(200), 1, 3, false, 0, true), QuitStep::Wait);
+        // Then: its main windows are all still there, it answers and rests: it read WM_CLOSE and stays in the tray.
+        assert_eq!(quit_step(QUIT_SETTLE, 1, 3, false, 0, true), QuitStep::Terminate);
+        // Still working (saving), or busy in its close: it keeps the whole grace period.
+        assert_eq!(quit_step(ms(1500), 1, 3, false, 0, false), QuitStep::Wait);
+        // A main window it was asked to close is gone but the process still runs (a helper may still answer while
+        // it saves): it is on its way out, and gets the whole grace period.
+        assert_eq!(quit_step(ms(1500), 1, 3, true, 0, true), QuitStep::Wait);
+        // A background process with no window: nothing to ask, no reason to wait.
+        assert_eq!(quit_step(ms(0), 1, 0, true, 0, false), QuitStep::Terminate);
+        // Processor time: 2 ms in a quarter second is rest, 100 ms is work.
+        assert!(at_rest(ms(2), ms(250)));
+        assert!(!at_rest(ms(100), ms(250)));
+    }
+
+    #[test]
+    fn a_helper_that_ended_does_not_hold_quit_back() {
+        let alive = |v: &[u32]| v.iter().copied().collect::<HashSet<u32>>();
+        // The tray app (10) hid its window 1; its helper (11) closed window 2 and ended: the app stays, not closing.
+        assert!(!is_closing(&[(1, 10), (2, 11)], &[1], &alive(&[10])));
+        // The app itself closed its window and still runs (saving): closing.
+        assert!(is_closing(&[(1, 10), (2, 11)], &[2], &alive(&[10, 11])));
+        // No window left at all: closing.
+        assert!(is_closing(&[(1, 10)], &[], &alive(&[10])));
+    }
+
+    #[test]
+    fn a_helper_that_ended_does_not_hide_the_app_s_work() {
+        let ms = Duration::from_millis;
+        let map = |v: &[(u32, u64)]| v.iter().map(|(p, t)| (*p, ms(*t))).collect::<std::collections::HashMap<u32, Duration>>();
+        let alive = |v: &[u32]| v.iter().copied().collect::<HashSet<u32>>();
+        // The app (10) worked 100 ms while its helper (11), with 2 s behind it, ended: 100 ms, not zero.
+        assert_eq!(cpu_used(&map(&[(10, 500), (11, 2000)]), &map(&[(10, 600)]), &alive(&[10])), Some(ms(100)));
+        assert!(!at_rest(ms(100), ms(250)));
+        // A running process that could not be read: unknown, never idle.
+        assert_eq!(cpu_used(&map(&[(10, 500)]), &map(&[]), &alive(&[10])), None);
+        assert_eq!(cpu_used(&map(&[(10, 500), (12, 1)]), &map(&[(10, 501), (12, 1)]), &alive(&[10, 12])), Some(ms(1)));
+    }
+
+    fn proc(pid: u32, parent: u32, exe: &str) -> Proc {
+        Proc { pid, parent, exe: exe.into() }
+    }
+
+    #[test]
+    fn quit_ends_only_the_copy_whose_icon_was_used() {
+        let argus = r"c:\program files\argus\argus.exe";
+        let claude = r"c:\users\me\appdata\local\anthropicclaude\claude.exe";
+        let procs = [
+            proc(4, 1, r"c:\windows\explorer.exe"),
+            proc(10, 4, argus),
+            // Its own helper process.
+            proc(11, 10, argus),
+            proc(20, 4, claude),
+            // Claude's MCP server: the same program, a copy of its own.
+            proc(21, 20, argus),
+        ];
+        let set = |v: &[u32]| v.iter().copied().collect::<HashSet<u32>>();
+        assert_eq!(quit_family(10, &procs), set(&[10, 11]));
+        // The icon of the helper still ends its whole copy.
+        assert_eq!(quit_family(11, &procs), set(&[10, 11]));
+        assert_eq!(quit_family(21, &procs), set(&[21]));
+        assert!(quit_family(99, &procs).is_empty());
+        // A loop of parents (reused process ids) ends.
+        assert_eq!(quit_family(30, &[proc(30, 31, argus), proc(31, 30, argus)]), set(&[30, 31]));
+    }
+
+    #[test]
+    fn a_copy_another_app_started_is_told_from_one_the_user_started() {
+        let argus = r"c:\program files\argus\argus.exe";
+        let procs = [
+            proc(4, 1, r"c:\windows\explorer.exe"),
+            proc(5, 1, r"c:\windows\system32\svchost.exe"),
+            proc(10, 4, argus),
+            proc(20, 4, r"c:\apps\claude\claude.exe"),
+            proc(21, 20, argus),
+            // Through a console: still started by Claude.
+            proc(22, 20, r"c:\windows\system32\cmd.exe"),
+            proc(23, 22, argus),
+            // A scheduled task at sign-in, and a copy whose starter has ended.
+            proc(30, 5, argus),
+            proc(31, 999, argus),
+            proc(40, 10, argus),
+        ];
+        let by_app = |pid| started_by_app(pid, &procs);
+        assert!(!by_app(10) && !by_app(30) && !by_app(31));
+        assert!(by_app(21) && by_app(23));
+        // Its own helper is part of its copy, not started by another app.
+        assert!(!by_app(40));
+    }
+
+    fn icon(id: &str, pid: u32, png: &str, tip: &str) -> tray_host::LiveIcon {
+        tray_host::LiveIcon {
+            id: id.into(),
+            exe: r"c:\program files\argus\argus.exe".into(),
+            tip: Some(tip.into()),
+            png: Some(png.into()),
+            repainted: false,
+            hidden: false,
+            clickable: true,
+            pid,
+            needs_ask: false,
+        }
+    }
+
+    #[test]
+    fn one_icon_shows_once() {
+        let skipped = |icons: &[tray_host::LiveIcon], helpers: &[u32]| {
+            let mut v: Vec<usize> = copies(icons, &mut |pid| helpers.contains(&pid)).into_iter().collect();
+            v.sort();
+            v
+        };
+        // Argus, and Claude's MCP copy of it with the same icon: only the user's copy shows.
+        let argus = [icon("live:argus.exe:1", 10, "A", "Argus"), icon("live:argus.exe:1:2", 21, "A", "Argus")];
+        assert_eq!(skipped(&argus, &[21]), [1]);
+        // Whichever was added first.
+        let swapped = [argus[1].clone(), argus[0].clone()];
+        assert_eq!(skipped(&swapped, &[21]), [0]);
+        // Two copies the user opened (two accounts): both stay.
+        assert_eq!(skipped(&argus, &[]), Vec::<usize>::new());
+        // One process added the same icon again: the newest stays.
+        let again = [icon("live:argus.exe:1", 10, "A", "Argus"), icon("live:argus.exe:2", 10, "A", "Argus")];
+        assert_eq!(skipped(&again, &[]), [0]);
+        // An app's distinct icons stay: another picture, another tooltip, or no picture known.
+        let distinct = [icon("a", 10, "A", "Argus"), icon("b", 10, "B", "Argus"), icon("c", 10, "A", "Argus - 2 alerts")];
+        assert_eq!(skipped(&distinct, &[]), Vec::<usize>::new());
+        let mut blank = again.clone();
+        blank[0].png = None;
+        blank[1].png = None;
+        assert_eq!(skipped(&blank, &[]), Vec::<usize>::new());
+        // A hidden icon never stands in for a shown one.
+        let mut hidden = argus.clone();
+        hidden[0].hidden = true;
+        assert_eq!(skipped(&hidden, &[21]), Vec::<usize>::new());
     }
 
     #[test]
@@ -1586,7 +1919,7 @@ mod tests {
         }
         assert!(main_window(&windows_of(&pids), true).is_some(), "test window never appeared");
         let exe = apps_enum::process_image_path(pid).unwrap_or_default();
-        let target = Target { exe, pids: pids.clone(), candidates: vec![title.clone()] };
+        let target = Target { exe, pids: pids.clone(), candidates: vec![title.clone()], owner: None };
 
         let before = shell_state();
         assert_eq!(open_target(&target, ""), Ok(Outcome::Focused));

@@ -426,8 +426,11 @@ impl Gpu {
             // tens of MB of committed memory); the docks bind a few dozen each. Some drivers refuse that reduced
             // set: the adapter's own limits are tried next.
             let reduced = wgpu::Limits { max_non_sampler_bindings: 4096, ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()) };
+            // Memory is taken from the card in blocks: 4 MB each. The « memory usage » hint starts at 8 MB and doubles, so
+            // opening one more window reserved 16 MB and left most of it empty.
+            let memory_hints = wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 4 << 20..4 << 20 };
             for limits in [reduced, adapter.limits()] {
-                match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
+                match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: memory_hints.clone(), ..Default::default() })) {
                     Ok((device, queue)) => {
                         watch_errors(&device);
                         let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);

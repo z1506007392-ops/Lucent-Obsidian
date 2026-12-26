@@ -246,6 +246,7 @@ mod tests {
             launch_path: None,
             windows: (0..n).map(|i| AppWindow { hwnd: 100 + i as i64, title: format!("Window {i}"), is_minimized: i == 1, is_active: false }).collect(),
             is_active: false,
+            opened: None,
         }
     }
 

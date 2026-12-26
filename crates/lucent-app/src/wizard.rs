@@ -95,9 +95,12 @@ impl Wizard {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
             if inside(self.st.grip, self.panel.input.cursor) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }

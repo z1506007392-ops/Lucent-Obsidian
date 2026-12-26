@@ -1,4 +1,4 @@
-//! Local-first SQLite store at `%APPDATA%\lucent\lucent.db`.
+//! Local-first SQLite store at `%APPDATA%\airybar\lucent.db`.
 
 use std::path::PathBuf;
 
@@ -22,7 +22,6 @@ pub struct Todo {
 }
 
 /// `%APPDATA%` folder name; the app sets its own (`set_data_folder`) so it never shares Lucent's settings.
-/// The taskbar state, appbars and exit.log keep their shared `lucent` paths: both apps must agree on the original taskbar.
 static FOLDER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// Select the data directory. Only the process holding the single-instance
@@ -30,6 +29,10 @@ static FOLDER: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 pub fn set_data_folder(name: &'static str) {
     let _ = FOLDER.set(name);
 }
+
+/// Former names of the app, newest first: (`%APPDATA%` folder, db file).
+pub(super) const FORMER: [(&str, &str); 5] =
+    [("lucent-obsidian", "lucent.db"), ("lucent-optimized", "lucent.db"), ("lucent", "lucent.db"), ("wingloss", "wingloss.db"), ("winglass", "winglass.db")];
 
 pub fn migrate_profile() -> Result<(), Box<dyn std::error::Error>> {
     let base = appdata();
@@ -43,19 +46,20 @@ pub fn migrate_profile() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The newest former name with a profile. An empty folder (for example, only exit.log) must not shadow a real profile.
+/// The db of the newest former name with a profile. An empty folder (for example, only exit.log) must not shadow a real
+/// profile.
 fn first_profile(base: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
-    for name in ["lucent-obsidian", "lucent-optimized", "lucent"] {
-        let dir = base.join(name);
-        if dir.join("lucent.db").try_exists()? {
-            return Ok(Some(dir));
+    for (name, db) in FORMER {
+        let db = base.join(name).join(db);
+        if db.try_exists()? {
+            return Ok(Some(db));
         }
     }
     Ok(None)
 }
 
-/// The database is published last. Its presence, not the directory, marks a
-/// finished migration. SQLite snapshots include committed changes in the WAL.
+/// The database is published last. Its presence, not the directory, marks a finished migration. The old folder stays:
+/// `leftovers` removes it once this copy is known to open.
 fn copy_profile(from: &std::path::Path, to: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let target = to.join("lucent.db");
     if target.try_exists()? {
@@ -66,21 +70,43 @@ fn copy_profile(from: &std::path::Path, to: &std::path::Path) -> Result<(), Box<
     if partial.try_exists()? {
         std::fs::remove_file(&partial)?;
     }
-    let old = Connection::open_with_flags(from.join("lucent.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    old.execute("VACUUM INTO ?1", params![partial.to_string_lossy().as_ref()])?;
-    drop(old);
-    let check = Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let result: String = check.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if result != "ok" {
-        return Err(format!("profile integrity check: {result}").into());
-    }
-    drop(check);
+    snapshot(from, &partial)?;
     // An optional picture locked by another program should not block startup.
-    if let Err(err) = copy_assets(from, to) {
-        eprintln!("[airybar] could not copy all profile assets: {err}");
+    if let Some(folder) = from.parent() {
+        if let Err(err) = copy_assets(folder, to) {
+            eprintln!("[airybar] could not copy all profile assets: {err}");
+        }
     }
     std::fs::rename(partial, target)?;
     Ok(())
+}
+
+/// SQLite snapshots include committed changes in the WAL. A damaged db (seen live: WinGlass) has none: its readable rows
+/// are copied instead, as `Db::open_file` does.
+fn snapshot(from: &std::path::Path, partial: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let whole = || -> rusqlite::Result<()> {
+        let old = Connection::open_with_flags(from, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        old.execute("VACUUM INTO ?1", params![partial.to_string_lossy().as_ref()]).map(drop)
+    };
+    if whole().is_ok() && healthy(partial) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(partial);
+    // Nothing read is no copy: starting over with an empty profile must not pass for one.
+    let rows: i64 = salvage(from, partial)?.query_row("SELECT (SELECT count(*) FROM kv) + (SELECT count(*) FROM notes) + (SELECT count(*) FROM todos)", [], |r| r.get(0))?;
+    if rows > 0 && healthy(partial) { Ok(()) } else { Err("the former profile cannot be read".into()) }
+}
+
+/// The file opens and SQLite finds nothing wrong in it. Changes nothing in it.
+pub(super) fn healthy(path: &std::path::Path) -> bool {
+    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)))
+        .is_ok_and(|s| s == "ok")
+}
+
+/// A former db itself or one of SQLite's files beside it, not a backup.
+pub(super) fn is_live_db(name: &str) -> bool {
+    FORMER.iter().any(|(_, db)| name.strip_prefix(db).is_some_and(|rest| matches!(rest, "" | "-wal" | "-shm" | "-journal" | ".migrating")))
 }
 
 fn copy_assets(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
@@ -88,8 +114,8 @@ fn copy_assets(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if matches!(name.to_str(), Some("taskbar_state.json" | "exit.log" | "appbars.json" |
-            "lucent.db" | "lucent.db-wal" | "lucent.db-shm" | "lucent.db-journal" | "lucent.db.migrating")) {
+        // The db was copied by itself; the rest belongs to one run of the app.
+        if name.to_str().is_some_and(|n| matches!(n, "taskbar_state.json" | "exit.log" | "appbars.json" | "perf.log") || is_live_db(n)) {
             continue;
         }
         let dst = to.join(&name);
@@ -103,83 +129,12 @@ fn copy_assets(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<
     Ok(())
 }
 
-fn appdata() -> PathBuf {
+pub(super) fn appdata() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn data_dir() -> PathBuf {
     appdata().join(FOLDER.get().copied().unwrap_or("lucent"))
-}
-
-/// Former names, newest first: (`%APPDATA%` folder = db file stem, WebView2 identifier).
-const LEGACY: [(&str, &str); 2] = [("wingloss", "com.wingloss.app"), ("winglass", "com.winglass.app")];
-
-/// The newest former name that left a data folder in `appdata`: WinGloss, then WinGlass.
-fn legacy_source(appdata: &std::path::Path) -> Option<(&'static str, &'static str)> {
-    LEGACY.into_iter().find(|(name, _)| appdata.join(name).is_dir())
-}
-
-/// WinGloss / WinGlass -> Lucent, on the first Lucent start: copies `%APPDATA%\wingloss` (else `%APPDATA%\winglass`:
-/// the db with settings, dock layout and pinned apps, image-frame and Start-button media, recipes, icon cache, taskbar
-/// state) to `%APPDATA%\lucent`, and that same generation's WebView2 localStorage (widget state) to the new identifier's
-/// profile. Runs before anything creates either target; never overwrites them. The old folders stay as a backup.
-pub fn migrate_legacy_data() {
-    let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) else { return };
-    let Some((name, identifier)) = legacy_source(&appdata) else { return };
-    if let Err(err) = migrate_dir(&appdata.join(name), &data_dir()) {
-        eprintln!("[airybar] could not copy the {name} data: {err}");
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        let storage: PathBuf = ["EBWebView", "Default", "Local Storage"].iter().collect();
-        if let Err(err) = migrate_dir(&local.join(identifier).join(&storage), &local.join("com.ayoubyone.lucent").join(&storage)) {
-            eprintln!("[airybar] could not copy the {name} localStorage: {err}");
-        }
-    }
-}
-
-/// Copies `old` to `new` when `new` does not exist yet, renaming `wingloss.db` / `winglass.db` (and their WAL) to
-/// `lucent.db`. The copy lands in a sibling folder first, so an interrupted run is redone rather than leaving half the data.
-fn migrate_dir(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<bool> {
-    if new.exists() || !old.is_dir() {
-        return Ok(false);
-    }
-    let partial = new.with_extension("migrating");
-    let _ = std::fs::remove_dir_all(&partial);
-    copy_tree(old, &partial)?;
-    for (stem, _) in LEGACY {
-        for suffix in ["", "-wal", "-shm"] {
-            let (db, target) = (partial.join(format!("{stem}.db{suffix}")), partial.join(format!("lucent.db{suffix}")));
-            if db.exists() && !target.exists() {
-                std::fs::rename(db, target)?;
-            }
-        }
-    }
-    // Windows refuses to rename a folder while anything holds a file in it, typically the antivirus scanning the
-    // fresh copy (seen live: "Access denied"). Retry for a few seconds, then copy into place rather than start empty.
-    for _ in 0..20 {
-        match std::fs::rename(&partial, new) {
-            Ok(()) => return Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(std::time::Duration::from_millis(250)),
-            Err(err) => return Err(err),
-        }
-    }
-    copy_tree(&partial, new)?;
-    let _ = std::fs::remove_dir_all(&partial);
-    Ok(true)
-}
-
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 const SCHEMA: &str = r#"
@@ -206,24 +161,28 @@ CREATE TABLE IF NOT EXISTS todos (
 CREATE INDEX IF NOT EXISTS todos_list ON todos(list_id, position);
 "#;
 
-/// Copies every row a table scan can read into a fresh file, then swaps it in; the damaged file stays beside it as
-/// `lucent.db.damaged-<time>`. Rows only the broken index still knew are lost (they were unreadable anyway).
+/// Copies every row a table scan can read into a fresh file. Rows only the broken index still knew are lost (they were
+/// unreadable anyway).
 // shortcut: a table whose scan itself fails midway is skipped whole; copy row by row if that is ever seen.
+fn salvage(path: &std::path::Path, fresh: &std::path::Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(fresh)?;
+    conn.execute_batch(SCHEMA)?;
+    conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
+    // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
+    for table in ["kv", "notes", "todos"] {
+        if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
+            eprintln!("[airybar] {table} could not be recovered: {err}");
+        }
+    }
+    conn.execute_batch("DETACH old")?;
+    Ok(conn)
+}
+
+/// Swaps in a fresh file with what can still be read; the damaged file stays beside it as `lucent.db.damaged-<time>`.
 fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let fresh = path.with_extension("db.rebuild");
     let _ = std::fs::remove_file(&fresh);
-    {
-        let conn = Connection::open(&fresh)?;
-        conn.execute_batch(SCHEMA)?;
-        conn.execute("ATTACH ?1 AS old", params![path.to_string_lossy()])?;
-        // `WHERE` turns off SQLite's bulk-copy shortcut, which would copy the broken index pages along.
-        for table in ["kv", "notes", "todos"] {
-            if let Err(err) = conn.execute(&format!("INSERT OR IGNORE INTO main.{table} SELECT * FROM old.{table} NOT INDEXED WHERE true"), []) {
-                eprintln!("[airybar] {table} could not be recovered: {err}");
-            }
-        }
-        conn.execute_batch("DETACH old")?;
-    }
+    drop(salvage(path, &fresh)?);
     let with = |p: &std::path::Path, suffix: &str| {
         let mut s = p.as_os_str().to_owned();
         s.push(suffix);
@@ -246,13 +205,12 @@ fn rebuild(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Whether there was a `secrets` table to drop.
-fn drop_secrets(conn: &Connection) -> rusqlite::Result<bool> {
-    let there = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'secrets')", [], |r| r.get(0))?;
+fn drop_secrets(conn: &Connection) -> rusqlite::Result<()> {
+    let there: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'secrets')", [], |r| r.get(0))?;
     if there {
         conn.execute_batch("PRAGMA secure_delete = ON; DROP TABLE secrets; VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA secure_delete = OFF;")?;
     }
-    Ok(there)
+    Ok(())
 }
 
 fn now_ts() -> i64 {
@@ -346,9 +304,8 @@ impl Db {
     /// more: it goes, from the backups beside the database too, and the files are rewritten so no copy stays in a free page.
     pub fn forget_secrets(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock();
-        if !drop_secrets(&conn)? {
-            return Ok(());
-        }
+        drop_secrets(&conn)?;
+        // Checked every time: a rebuilt database has no such table while its older backups still do.
         let Some(path) = conn.path().map(PathBuf::from) else { return Ok(()) };
         for file in path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
             if file.file_name().to_string_lossy().starts_with("lucent.db.backup-") {
@@ -459,7 +416,7 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::{Db, legacy_source, migrate_dir};
+    use super::Db;
 
     #[test]
     fn profile_migration_retries_incomplete_destinations_and_keeps_live_wal_data() {
@@ -471,18 +428,18 @@ mod tests {
         std::fs::create_dir_all(&new).unwrap();
         std::fs::write(new.join("lucent.db.migrating"), "interrupted").unwrap();
         std::fs::write(old.join("lucent.db"), "unreadable").unwrap();
-        assert!(super::copy_profile(&old, &new).is_err());
+        assert!(super::copy_profile(&old.join("lucent.db"), &new).is_err());
         assert!(!new.join("lucent.db").exists());
         std::fs::remove_file(old.join("lucent.db")).unwrap();
         let source = Db::open_file(&old.join("lucent.db")).unwrap();
         source.kv_set("layout", "old").unwrap();
         std::fs::write(old.join("marker.txt"), "kept").unwrap();
-        super::copy_profile(&old, &new).unwrap();
+        super::copy_profile(&old.join("lucent.db"), &new).unwrap();
         let target = Db::open_file(&new.join("lucent.db")).unwrap();
         assert_eq!(target.kv_get("layout").as_deref(), Some("old"));
         assert_eq!(std::fs::read_to_string(new.join("marker.txt")).unwrap(), "kept");
         target.kv_set("layout", "changed").unwrap();
-        super::copy_profile(&old, &new).unwrap();
+        super::copy_profile(&old.join("lucent.db"), &new).unwrap();
         assert_eq!(target.kv_get("layout").as_deref(), Some("changed"));
         drop((source, target));
         let _ = std::fs::remove_dir_all(base);
@@ -581,61 +538,26 @@ mod tests {
     #[test]
     fn a_renamed_app_keeps_its_profile() {
         let base = std::env::temp_dir().join(format!("lucent-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         assert_eq!(super::first_profile(&base).unwrap(), None);
+        std::fs::create_dir_all(base.join("winglass")).unwrap();
+        Db::open_file(&base.join("winglass/winglass.db")).unwrap().kv_set("settings", "{}").unwrap();
+        let first = super::first_profile(&base).unwrap().unwrap();
+        assert_eq!(first, base.join("winglass").join("winglass.db"));
+        super::copy_profile(&first, &base.join("airybar")).unwrap();
+        assert_eq!(Db::open_file(&base.join("airybar/lucent.db")).unwrap().kv_get("settings").as_deref(), Some("{}"));
+        assert!(!base.join("airybar/winglass.db").exists());
         std::fs::create_dir_all(base.join("lucent")).unwrap();
         Db::open_file(&base.join("lucent/lucent.db")).unwrap();
-        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent")));
+        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent/lucent.db")));
         std::fs::create_dir_all(base.join("lucent-optimized")).unwrap();
-        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent")));
+        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent/lucent.db")));
         Db::open_file(&base.join("lucent-optimized/lucent.db")).unwrap();
-        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent-optimized")));
+        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent-optimized/lucent.db")));
         std::fs::create_dir_all(base.join("lucent-obsidian")).unwrap();
         Db::open_file(&base.join("lucent-obsidian/lucent.db")).unwrap();
-        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent-obsidian")));
+        assert_eq!(super::first_profile(&base).unwrap(), Some(base.join("lucent-obsidian/lucent.db")));
         std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn the_winglass_folder_is_copied_once_with_the_db_renamed() {
-        let root = std::env::temp_dir().join(format!("lucent-migrate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (old, new) = (root.join("winglass"), root.join("lucent"));
-        std::fs::create_dir_all(old.join("widget_media")).unwrap();
-        std::fs::write(old.join("winglass.db"), "db").unwrap();
-        std::fs::write(old.join("winglass.db-wal"), "wal").unwrap();
-        std::fs::write(old.join("widget_media").join("frame-1.gif"), "gif").unwrap();
-
-        assert!(migrate_dir(&old, &new).unwrap());
-        assert_eq!(std::fs::read_to_string(new.join("lucent.db")).unwrap(), "db");
-        assert_eq!(std::fs::read_to_string(new.join("lucent.db-wal")).unwrap(), "wal");
-        assert_eq!(std::fs::read_to_string(new.join("widget_media").join("frame-1.gif")).unwrap(), "gif");
-        assert!(old.join("winglass.db").exists(), "the old folder stays as a backup");
-        assert!(!root.join("lucent.migrating").exists());
-
-        // Once Lucent has its own folder, the old one is never copied over it again.
-        std::fs::write(old.join("winglass.db"), "newer").unwrap();
-        assert!(!migrate_dir(&old, &new).unwrap());
-        assert_eq!(std::fs::read_to_string(new.join("lucent.db")).unwrap(), "db");
-        // Nothing to migrate on a fresh install.
-        assert!(!migrate_dir(&root.join("missing"), &root.join("fresh")).unwrap());
-        assert!(!root.join("fresh").exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn wingloss_data_wins_over_winglass_and_its_db_is_renamed() {
-        let root = std::env::temp_dir().join(format!("lucent-legacy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(legacy_source(&root), None);
-        std::fs::create_dir_all(root.join("winglass")).unwrap();
-        assert_eq!(legacy_source(&root), Some(("winglass", "com.winglass.app")));
-        std::fs::create_dir_all(root.join("wingloss")).unwrap();
-        assert_eq!(legacy_source(&root), Some(("wingloss", "com.wingloss.app")));
-
-        std::fs::write(root.join("wingloss").join("wingloss.db"), "db").unwrap();
-        assert!(migrate_dir(&root.join("wingloss"), &root.join("lucent")).unwrap());
-        assert_eq!(std::fs::read_to_string(root.join("lucent").join("lucent.db")).unwrap(), "db");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -649,10 +571,15 @@ mod tests {
         db.kv_set("settings", "{}").unwrap();
         db.conn.lock().execute_batch(&format!("CREATE TABLE secrets (name TEXT PRIMARY KEY, blob TEXT NOT NULL, updated_at INTEGER NOT NULL); INSERT INTO secrets VALUES ('ics_urls', '{marker}', 0);")).unwrap();
         db.backup_to(&backup).unwrap();
+        let late = root.join("lucent.db.backup-2");
+        std::fs::copy(&backup, &late).unwrap();
         let holds = |p: &std::path::Path| std::fs::read(p).unwrap().windows(marker.len()).any(|w| w == marker.as_bytes());
         assert!(holds(&backup));
+        let kept = std::fs::read(&late).unwrap();
         db.forget_secrets().unwrap();
-        // Nothing left to do on the next start.
+        // A database already without the table (rebuilt, or cleaned before) still cleans a backup that has it.
+        std::fs::write(&late, kept).unwrap();
+        assert!(holds(&late));
         db.forget_secrets().unwrap();
         assert_eq!(db.kv_get("settings").as_deref(), Some("{}"));
         assert_eq!(Db::open_file(&backup).unwrap().kv_get("settings").as_deref(), Some("{}"));

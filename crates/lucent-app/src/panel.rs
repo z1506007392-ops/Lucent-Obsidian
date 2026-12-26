@@ -27,6 +27,7 @@ use crate::ui::theme::{Size, Theme};
 use crate::widgets::data::Data;
 use crate::widgets::ui::{Input, KeyIn, Ui};
 use crate::widgets::{Act, CxParts};
+use crate::window_drag::{self, WindowDrag};
 
 /// What one frame of a panel's content asked for.
 #[derive(Default)]
@@ -75,6 +76,7 @@ pub struct Panel {
     pub opacity: f32,
     /// The widget instance its content reads notes and per-instance data for (`panel` for the built-in cards).
     pub instance: String,
+    drag: Option<WindowDrag>,
 }
 
 impl Panel {
@@ -135,6 +137,7 @@ impl Panel {
             region: (0, 0, 0, 0),
             opacity: 1.0,
             instance: "panel".into(),
+            drag: None,
         };
         panel.place(pos);
         Ok(panel)
@@ -142,7 +145,10 @@ impl Panel {
 
     /// The window rect for the card at `pos` at the current scale.
     fn window_rect(&self, pos: (i32, i32)) -> RECT {
-        let s = self.scale;
+        self.window_rect_at(pos, self.scale)
+    }
+
+    fn window_rect_at(&self, pos: (i32, i32), s: f64) -> RECT {
         let pad = (PAD as f64 * s).round() as i32;
         let (w, h) = ((self.card.0 as f64 * s).round() as i32, (self.card.1 as f64 * s).round() as i32);
         RECT { left: pos.0 - pad, top: pos.1 - pad, right: pos.0 + w + pad, bottom: pos.1 + h + pad }
@@ -188,6 +194,76 @@ impl Panel {
         self.pos = (window_pos.0 + pad, window_pos.1 + pad);
         if dpi_changed {
             self.place(self.pos);
+        }
+    }
+
+    /// The press just received holds the window by that spot: it follows the mouse until the button is released
+    /// (`dragged` gets the events that come next).
+    pub fn start_drag(&mut self) {
+        window_drag::capture(self.hwnd);
+        self.drag = Some(WindowDrag::new(window_drag::message_cursor(), self.pos, self.scale));
+    }
+
+    /// Whether `event` belongs to the move under way, and is not for the content.
+    pub fn dragged(&mut self, event: &WindowEvent, key: Option<&KeyIn>) -> bool {
+        let Some(d) = self.drag else { return false };
+        match event {
+            WindowEvent::CursorMoved { .. } => {
+                // Another window took the mouse (Alt+Tab, a prompt): the release may never come here.
+                if !window_drag::has_capture(self.hwnd) {
+                    self.drag = None;
+                    return false;
+                }
+                if let Some(c) = overlay::cursor() {
+                    let was = (self.pos, self.scale);
+                    self.follow(d, c);
+                    if was != (self.pos, self.scale) {
+                        let r = self.window_rect(self.pos);
+                        window_drag::retell(self.hwnd, (r.left, r.top), c);
+                    }
+                }
+                true
+            }
+            WindowEvent::MouseInput { button: MouseButton::Left, state, .. } => {
+                self.drag = None;
+                // The last spot: the button can come up before the last move is handled.
+                if *state == ElementState::Released && !d.over {
+                    let c = window_drag::message_cursor();
+                    self.follow(d, c);
+                    let r = self.card_screen();
+                    let edge = RECT { bottom: r.top + 1, ..r };
+                    self.go((window_drag::let_go(self.pos, overlay::any_screen_shows(edge), overlay::work_top(c)), self.scale));
+                }
+                *state == ElementState::Released
+            }
+            // Escape puts it back, as in Windows' own move.
+            WindowEvent::KeyboardInput { .. } => {
+                if matches!(key, Some(KeyIn::Escape)) && !d.over {
+                    self.drag = Some(WindowDrag { over: true, ..d });
+                    self.go(d.from);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn follow(&mut self, d: WindowDrag, cursor: (i32, i32)) {
+        if !d.over {
+            let to = window_drag::follow(cursor, d.grab, self.pos, self.scale, |p, s| self.window_rect_at(p, s), overlay::scale_of);
+            self.go(to);
+        }
+    }
+
+    fn go(&mut self, (pos, scale): ((i32, i32), f64)) {
+        if scale != self.scale {
+            self.scale = scale;
+            self.place(pos);
+            self.redraw();
+        } else if pos != self.pos {
+            self.pos = pos;
+            let r = self.window_rect(pos);
+            overlay::move_to(self.hwnd, r.left, r.top);
         }
     }
 
@@ -239,6 +315,7 @@ impl Panel {
             self.shown = false;
             overlay::hide(self.hwnd);
             self.input = Input::default();
+            self.drag = None;
         }
     }
 
@@ -340,6 +417,7 @@ impl Panel {
         };
         let cx = parts.cx(data, &self.instance);
         let mut out = Frame::default();
+        let over;
         {
             let mut ui = Ui::new(&mut p, self.renderer.text(), &mut self.input, &mut out.acts, &cx, self.alpha);
             f(&mut ui, card);
@@ -352,6 +430,7 @@ impl Panel {
             ui.input.kb_total = ui.kb_count();
             out.a11y = ui.take_a11y();
             out.moving = ui.moving;
+            over = ui.over;
             out.wake = if ui.input.acted() { Some(0.0) } else { ui.wake };
             out.icons = std::mem::take(&mut ui.icons);
             out.pictures = std::mem::take(&mut ui.pictures);
@@ -369,7 +448,7 @@ impl Panel {
             let scene = (glass, crate::content_hash(&p.quads, &p.texts));
             if self.dirty || self.last_scene.as_ref() != Some(&scene) {
                 self.window.pre_present_notify();
-                self.dirty = !self.renderer.render(&glass, &[], &p.quads, &p.texts, (p.quads.len(), p.texts.len()));
+                self.dirty = !self.renderer.render(&glass, &[], &p.quads, &p.texts, over.unwrap_or((p.quads.len(), p.texts.len())));
                 if !self.dirty {
                     self.last_scene = Some(scene);
                 }

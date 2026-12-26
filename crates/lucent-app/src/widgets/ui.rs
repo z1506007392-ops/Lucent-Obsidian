@@ -162,6 +162,10 @@ pub struct A11y {
 #[derive(Clone, Copy)]
 enum Kind {
     Button,
+    /// One of several (a segment, a page of the sidebar): picked or not.
+    Choice(bool),
+    /// A text field.
+    Field,
     Switch(bool),
     Slider(f32),
 }
@@ -297,6 +301,8 @@ pub fn flyout_card(p: &mut Painter, t: &Theme, r: [f32; 4], a: f32, solid: f32, 
 }
 
 pub struct Ui<'a> {
+    /// Where the top layer starts (`on_top`).
+    pub over: Option<(usize, usize)>,
     kb_n: std::cell::Cell<usize>,
     kb_last: std::cell::Cell<[f32; 4]>,
     kb_rect: std::cell::Cell<Option<[f32; 4]>>,
@@ -330,7 +336,7 @@ pub struct Ui<'a> {
 
 impl<'a> Ui<'a> {
     pub fn new(p: &'a mut Painter, m: &'a mut dyn Measure, input: &'a mut Input, acts: &'a mut Vec<Act>, cx: &'a Cx<'a>, alpha: f32) -> Ui<'a> {
-        Ui { kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
+        Ui { over: None, kb_n: Default::default(), kb_last: std::cell::Cell::new([f32::NAN; 4]), kb_rect: Default::default(), a11y: Default::default(), a11y_name: Default::default(), a11y_kind: std::cell::Cell::new(Kind::Button), p, m, input, acts, cx, alpha, enabled: true, id_base: 0, open: false, toggle_flyout: false, close_flyout: false, moving: false, wake: None, icons: Vec::new(), pictures: Vec::new() }
     }
 
     pub fn id(&self, n: u64) -> u64 {
@@ -375,6 +381,8 @@ impl<'a> Ui<'a> {
             self.kb_n.set(self.kb_n.get() + 1);
             let (role, toggled, value) = match self.a11y_kind.replace(Kind::Button) {
                 Kind::Button => (accesskit::Role::Button, None, None),
+                Kind::Choice(on) => (accesskit::Role::RadioButton, Some(on), None),
+                Kind::Field => (accesskit::Role::TextInput, None, None),
                 Kind::Switch(on) => (accesskit::Role::Switch, Some(on), None),
                 Kind::Slider(v) => (accesskit::Role::Slider, None, Some(v)),
             };
@@ -386,6 +394,21 @@ impl<'a> Ui<'a> {
             self.kb_rect.set(Some(r));
         }
         focused
+    }
+
+    /// What the reader calls the control asked about next (one without a text of its own, or with a hint after its label).
+    pub fn name(&self, name: &str) {
+        *self.a11y_name.borrow_mut() = name.to_string();
+    }
+
+    /// The control asked about next is one of several, picked or not.
+    pub fn choice(&self, on: bool) {
+        self.a11y_kind.set(Kind::Choice(on));
+    }
+
+    /// The control asked about next is a text field.
+    pub fn field(&self) {
+        self.a11y_kind.set(Kind::Field);
     }
 
     /// The focused control's rect this frame (for the ring and scrolling it into view).
@@ -445,6 +468,12 @@ impl<'a> Ui<'a> {
 
     // ------------------------------------------------------------------ paint
 
+    /// What is painted from now on covers everything before it, texts too (within a layer they are drawn after every
+    /// quad). One such layer a frame, in a panel.
+    pub fn on_top(&mut self) {
+        self.over = Some((self.p.quads.len(), self.p.texts.len()));
+    }
+
     pub fn quad(&mut self, q: Quad) {
         let a = q.shape[3] * self.alpha;
         self.p.quad(q.opacity(a));
@@ -492,30 +521,9 @@ impl<'a> Ui<'a> {
         self.p.label(self.m, text, size, weight, x, w, cy, align, c)
     }
 
-    /// `text` broken into lines at most `w` wide. A word wider than the line breaks between characters: Chinese
-    /// and Japanese have no spaces, and a whole sentence of them used to end up on one line, cut with « … ».
+    /// `text` broken into lines at most `w` wide (`wrap_by`).
     pub fn wrap(&mut self, text: &str, size: f32, weight: u16, w: f32) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for word in text.split_whitespace() {
-            if let Some(last) = out.last_mut() {
-                let joined = format!("{last} {word}");
-                if self.measure(&joined, size, weight) <= w {
-                    *last = joined;
-                    continue;
-                }
-            }
-            let mut cur = String::new();
-            for ch in word.chars() {
-                cur.push(ch);
-                if cur.chars().count() > 1 && self.measure(&cur, size, weight) > w {
-                    cur.pop();
-                    out.push(std::mem::take(&mut cur));
-                    cur.push(ch);
-                }
-            }
-            out.push(cur);
-        }
-        out
+        wrap_by(text, w, |t| self.measure(t, size, weight))
     }
 
     /// `text` word-wrapped in `[x, w]` from `top`, `line_h` per line, aligned to the reading start. Returns its height.
@@ -569,10 +577,15 @@ impl<'a> Ui<'a> {
         true
     }
 
+    /// The icon layer of `key` once it is loaded (asked of the loader either way), for a quad of the caller's own.
+    pub fn icon_layer(&mut self, key: &str) -> Option<u32> {
+        self.icons.push(key.to_string());
+        self.cx.icons.peek(key)
+    }
+
     /// The icon layer `key` in `r` if it is loaded (asked of the loader either way). False: draw a stand-in.
     pub fn loaded_icon(&mut self, key: &str, r: [f32; 4]) -> bool {
-        self.icons.push(key.to_string());
-        let Some(layer) = self.cx.icons.peek(key) else { return false };
+        let Some(layer) = self.icon_layer(key) else { return false };
         self.quad(Quad::new(r[0], r[1], r[2], r[3], [0.0; 4]).icon(layer));
         true
     }
@@ -688,11 +701,6 @@ impl<'a> Ui<'a> {
         self.lens_switch([x, cy - crate::widgets::ls(10.0), 34.0, 20.0], on, None)
     }
 
-    /// The Settings rows' larger one, 46 x 26. Keyed by a stable `id`: a scrolled row never takes over another row's travel.
-    pub fn toggle_large_id(&mut self, id: u64, x: f32, cy: f32, on: bool) -> bool {
-        self.lens_switch([x, cy - crate::widgets::ls(13.0), 46.0, 26.0], on, Some(id))
-    }
-
     /// The Start menu's switch, 36 x 20.
     pub fn glass_toggle(&mut self, x: f32, cy: f32, on: bool) -> bool {
         self.lens_switch([x, cy - crate::widgets::ls(10.0), 36.0, 20.0], on, None)
@@ -720,12 +728,10 @@ impl<'a> Ui<'a> {
         p
     }
 
-    /// Every switch: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and lights
-    /// a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
+    /// The pointer and keyboard half of a switch in `r`: how far its thumb is (0 off .. 1 on, eased), and whether it flips
+    /// now (a click, or the thumb dragged past the middle). The caller paints it.
     /// Dragged, the thumb follows the pointer and the side it is let go on counts: back where it started changes nothing.
-    fn lens_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
-        let track = self.t().track;
-        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
+    pub fn switch_state(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> (f32, bool) {
         // Without an id it is keyed by place: a scrolled switch gets a new key and simply starts at rest.
         let key = self.id_base ^ id.unwrap_or_else(|| ((r[0].round() as i64 as u64) << 32) ^ (r[1].round() as i64 as u64)) ^ 0x5717_c400;
         let hit = [r[0] - 4.0, r[1] - r[3] * 0.25, r[2] + 8.0, r[3] * 1.5];
@@ -741,6 +747,28 @@ impl<'a> Ui<'a> {
             }
         }
         let p = self.switch_travel(key, on, held);
+        self.a11y_kind.set(Kind::Switch(on));
+        // Asked every frame: it also counts the switch among the keyboard's stops.
+        let clicked = self.clicked(hit);
+        let flip = match held {
+            Some(h) if !self.input.down => {
+                // The tile or row under the switch must not take the end of a drag for a click.
+                self.input.release = None;
+                self.moving = true;
+                (h > 0.5) != on
+            }
+            Some(_) => false,
+            None => clicked,
+        };
+        (p, flip)
+    }
+
+    /// Every switch of the bar: a smoky glass pill and a clear glass lens, taller than the pill, that slides over it and
+    /// lights a glowing core when on (accent underglow beneath). The lens eases across in ~0.2 s.
+    fn lens_switch(&mut self, r: [f32; 4], on: bool, id: Option<u64>) -> bool {
+        let track = self.t().track;
+        let off = [lighten(track, 0.06), track, lighten(track, -0.05)];
+        let (p, flip) = self.switch_state(r, on, id);
         let mix = |a: [f32; 4], b: [f32; 4]| [a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p, a[2] + (b[2] - a[2]) * p, a[3] + (b[3] - a[3]) * p];
         let rad = r[3] / 2.0;
         // On = the accent colour (any hue picked in Settings), shaded from lit top to deep bottom.
@@ -788,24 +816,12 @@ impl<'a> Ui<'a> {
         );
         self.quad(Quad::new(lx + lw * 0.22, ly + 2.5, lw * 0.56, 4.0, [1.0, 1.0, 1.0, 0.55]).radius(2.0).soft(1.5));
         self.quad(Quad::new(lx + lw * 0.3, ly + lh - 5.0, lw * 0.4, 2.5, [1.0, 1.0, 1.0, 0.3]).radius(1.25).soft(1.5));
-        self.a11y_kind.set(Kind::Switch(on));
-        // Asked every frame: it also counts the switch among the keyboard's stops.
-        let clicked = self.clicked(hit);
-        match held {
-            Some(h) if !self.input.down => {
-                // The tile or row under the switch must not take the end of a drag for a click.
-                self.input.release = None;
-                self.moving = true;
-                (h > 0.5) != on
-            }
-            Some(_) => false,
-            None => clicked,
-        }
+        flip
     }
 
-    /// Horizontal slider, `value` 0..1. While dragged (or clicked, or wheeled by `step`), returns the new value.
-    /// Right to left (`flip`), the value grows toward the left: `(right - cursor) / width`.
-    pub fn slider(&mut self, n: u64, r: [f32; 4], value: f32, color: Rgba, flip: bool, step: f32) -> Option<f32> {
+    /// The pointer and keyboard half of a slider on the track `r`, `value` 0..1. While dragged (or clicked, or wheeled by
+    /// `step`), returns the new value. Right to left (`flip`), it grows toward the left. The caller paints it.
+    pub fn slider_state(&mut self, n: u64, r: [f32; 4], value: f32, flip: bool, step: f32) -> Option<f32> {
         let id = self.id(n);
         let hit = [r[0] - 6.0, r[1] - 8.0, r[2] + 12.0, r[3] + 16.0];
         if self.enabled && self.input.press.is_some_and(|(x, y, b)| b == Button::Left && inside(hit, (x, y))) {
@@ -827,6 +843,12 @@ impl<'a> Ui<'a> {
             let k = if flip { -self.input.kb_step } else { self.input.kb_step };
             out = Some((value + k * step.max(0.01)).clamp(0.0, 1.0));
         }
+        out
+    }
+
+    /// Horizontal slider, `value` 0..1 (`slider_state`), in `color`.
+    pub fn slider(&mut self, n: u64, r: [f32; 4], value: f32, color: Rgba, flip: bool, step: f32) -> Option<f32> {
+        let out = self.slider_state(n, r, value, flip, step);
         let v = out.unwrap_or(value).clamp(0.0, 1.0);
         let track = self.t().track;
         let cy = r[1] + r[3] / 2.0;
@@ -1061,10 +1083,61 @@ impl<'a> Ui<'a> {
     }
 }
 
+/// `text` broken into lines at most `w` wide. A word wider than the line breaks between characters, and so does
+/// Chinese, which has no spaces: it goes on after the word before it, and never starts a line with its punctuation.
+pub fn wrap_by(text: &str, w: f32, mut width: impl FnMut(&str) -> f32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut cur = String::new();
+        if let Some(last) = out.last_mut() {
+            let joined = format!("{last} {word}");
+            if width(&joined) <= w {
+                *last = joined;
+                continue;
+            }
+            if word.contains(|c: char| ('\u{2E80}'..'\u{FF00}').contains(&c)) {
+                cur = format!("{last} ");
+                out.pop();
+            }
+        }
+        for ch in word.chars() {
+            cur.push(ch);
+            if cur.chars().count() > 1 && !"，。、；：！？）”》…".contains(ch) && width(&cur) > w {
+                cur.pop();
+                // A Latin word or number in the Chinese goes down whole.
+                let latin = if ch.is_ascii_graphic() { cur.trim_end_matches(|c: char| c.is_ascii_graphic()).len() } else { cur.len() };
+                let next = cur.split_off(if latin == 0 { cur.len() } else { latin });
+                out.push(cur.trim_end().to_string());
+                cur = next;
+                cur.push(ch);
+            }
+        }
+        out.push(cur);
+    }
+    out
+}
+
+
 /// A caret kept inside its field. Not `clamp`: a card's first frame can be too narrow for its view, the field's width
 /// is then negative, and `clamp` panics on it.
 pub fn caret_x(x: f32, left: f32, width: f32) -> f32 {
     x.min(left + width - 1.5).max(left)
+}
+
+#[cfg(test)]
+mod wrapping {
+    #[test]
+    fn chinese_fills_its_lines_and_keeps_words_and_punctuation() {
+        // A Chinese character is as wide as two Latin letters.
+        let wrap = |text, w| super::wrap_by(text, w, |t| t.chars().map(|c| if c.is_ascii() { 1.0 } else { 2.0 }).sum());
+        assert_eq!(wrap("跟随 Windows 的浅色和深色模式", 20.0), ["跟随 Windows 的浅色", "和深色模式"]);
+        // « Win+E » goes down whole, and a comma never starts a line.
+        assert_eq!(wrap("每次单独按下都会打开，Win+E照常可用。", 24.0), ["每次单独按下都会打开，", "Win+E照常可用。"]);
+        assert_eq!(wrap("一二三四五，六", 10.0), ["一二三四五，", "六"]);
+        // Words with spaces break as before, one too long for the line between its letters.
+        assert_eq!(wrap("abc def ghi", 7.0), ["abc def", "ghi"]);
+        assert_eq!(wrap("abcdefghij", 4.0), ["abcd", "efgh", "ij"]);
+    }
 }
 
 #[cfg(test)]

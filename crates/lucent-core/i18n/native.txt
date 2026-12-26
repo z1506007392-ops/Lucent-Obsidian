@@ -125,6 +125,8 @@ Icons stay in their place|图标保持原位
 They still grow under the cursor, without pushing their neighbors aside.|它们仍会在光标下放大，但不会推开相邻图标。
 Dim minimized apps|淡化已最小化的应用
 An app whose windows are all minimized shows a fainter icon.|所有窗口都已最小化的应用会显示较淡的图标。
+Open apps on their own side|已打开的应用单独一栏
+A pinned app moves past the divider while it is open and goes back to its place once it is closed. Off: pinned apps never move.|固定的应用打开后，图标移到分隔线另一边；关掉后回到原来的位置。关闭此项：固定的应用始终不动。
 Visibility of minimized apps|已最小化应用的可见度
 GPU|GPU
 Which processor draws the bar and its animations. The docks rebuild on it as soon as you pick another one.|由哪个处理器绘制任务条及其动画。选择另一个后，任务条会立即在该处理器上重建。
@@ -218,7 +220,7 @@ Day theme|日间主题
 Night theme|夜间主题
 Windows accent color|Windows 强调色
 The accent follows the one set in Windows, even when Windows takes it from your wallpaper.|强调色跟随 Windows 的设置，即使 Windows 从壁纸中取色也一样。
-Changes theme with Windows' light and dark mode. Pick the day and night themes in Settings › Liquid Glass.|跟随 Windows 的浅色和深色模式切换主题。可在“设置 › Liquid Glass”中选择日间和夜间主题。
+Changes theme with Windows' light and dark mode. Pick the day and night themes in Settings › Appearance.|跟随 Windows 的浅色和深色模式切换主题。可在“设置 › 外观”中选择日间和夜间主题。
 You're all set|一切就绪
 Six things worth knowing before you start.|开始前值得了解的六件事。
 Gives the Windows taskbar back at any time.|随时恢复 Windows 任务栏。
@@ -243,3 +245,46 @@ Layout imported|布局已导入
 Import failed|导入失败
 Items missing on this PC left out: {n}|已跳过本机不存在的项目：{n}
 License|许可证
+Editing|正在编辑
+Glass|玻璃
+Color and font|颜色和字体
+Any color|任意颜色
+Size and shape|大小和形状
+Icon motion|图标动效
+Icon|图标
+More|更多
+Position and style|位置和样式
+Show and hide|显示和隐藏
+Windows and screens|窗口和多屏
+App icons|应用图标
+Widgets on the bar|栏上的小组件
+Hidden icons|隐藏的图标
+Exact size|精确大小
+Smaller|小一点
+Larger|大一点
+My recipes|我的配方
+Starter recipes|入门配方
+Save|保存
+Give it a name you have not used yet.|请起一个还没用过的名字。
+Language and time|语言和时间
+Startup and notices|启动和通知
+Windows key|Windows 键
+Alt + Tab and search|Alt + Tab 和搜索
+Quick reference|速查
+Open the Airybar menu|打开 Airybar 菜单
+Open search|打开搜索
+Space|空格
+Power and games|省电和游戏
+Recovery|恢复
+Window|窗口外观
+Light|浅色
+Follow Windows|跟随 Windows
+Day|日间
+Night|夜间
+Close|关闭
+No matching settings|没有匹配的设置
+No matching module|没有匹配的模块
+Preview|预览
+Pick which screen's bar you edit at the top of this page.|打开后，在本页顶部选择要编辑哪个屏幕的栏。
+Shortcuts|快捷键
+System|跟随系统

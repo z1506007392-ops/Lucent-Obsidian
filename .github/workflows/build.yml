@@ -49,7 +49,7 @@ jobs:
           path: C:/BuildCache/lucent-optimized/dist/bundle/nsis/*
           if-no-files-found: error
 
-  # A clean Windows with a real former version installed and running, then the installer.
+  # A clean Windows with a real older version, then the installer: the settings stay, nothing of the old one does.
   upgrade:
     needs: windows
     if: ${{ github.event_name != 'pull_request' && !cancelled() && (needs.windows.result == 'success' || inputs.installer_run) }}
@@ -57,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [obsidian, nsis, msi, none]
+        from: [obsidian, nsis, msi, "1.0.0", "1.0.1", none]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

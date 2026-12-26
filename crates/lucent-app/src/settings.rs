@@ -1,24 +1,28 @@
-//! SettingsModal: Lucent's settings in a glass Panel of its own, opened from the dock menu, the Start menu
-//! (« Paramètres Lucent ») or `--open-settings`. A sidebar (smart search over every setting, in the current language
-//! and English, then the tabs) beside a scrolled pane of sections. Every change is saved at once and reaches every
-//! dock live (main.rs `apply_settings`): theme, size, language, glass, modules.
+//! The Settings window: a Panel of its own, opened from the dock menu, the Start menu or `--open-settings`. A sidebar
+//! (smart search over every setting, in the current language and English, then the pages) beside a sheet with one page:
+//! its sections as tabs over one scrolled list. Light, dark or Windows' own mode (`skin`), whatever the bar's theme is.
+//! Every change is saved at once and reaches every dock live (main.rs `apply_settings`).
 //!
 //! Text fields commit on Enter, Tab or a click elsewhere; Escape drops the edit first, a second Escape closes.
 //!
 //! Every row comes from one table (`table`): drawn, searched and jumped to from the same entries.
 
+mod skin;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use lucent_core::graphics;
-use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
+use lucent_core::{appearance, graphics};
+use lucent_core::i18n::{Lang, Text, bi, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_FLYOUT_SCALE, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_FLYOUT_SCALE, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 
+use self::skin::{Face, Skin};
+pub use self::skin::{STONE, stone_mips};
 use crate::panel::{Frame, Panel, Style};
 use crate::picker;
 use crate::ui::paint::Align;
@@ -26,22 +30,29 @@ use crate::ui::theme::{self, with_alpha};
 use crate::widgets::data::{list, num, text};
 use crate::widgets::format;
 use crate::widgets::caret::Caret;
-use crate::widgets::ui::{KeyIn, Ui, glyph, inside};
+use crate::widgets::ui::{KeyIn, Ui, inside};
 use crate::widgets::{Act, Data, Item};
 
 const W: f32 = 1000.0;
 const H: f32 = 680.0;
-const RADIUS: f32 = 26.0;
-const EDGE: f32 = 18.0;
-const SIDE: f32 = 232.0;
-/// Padding inside a section card.
-const INSET: f32 = 16.0;
-const CARD_R: f32 = 16.0;
-const PILL_H: f32 = 28.0;
+const RADIUS: f32 = 22.0;
+/// The sidebar, and the sheet beside it: `EDGE` from the window's other three sides.
+const SIDE: f32 = 212.0;
+const EDGE: f32 = 8.0;
+/// From the sheet's sides to the settings on it.
+const INSET: f32 = 26.0;
+/// How far a setting that depends on the one above it is moved in.
+const SUB: f32 = 18.0;
 const FIELD_H: f32 = 32.0;
-/// `Ui::scroll` ids: the pane, the search results.
+const SLIDER_W: f32 = 300.0;
+/// Between two settings side by side.
+const GAP: f32 = 36.0;
+/// The bar's own segments (`pills_in`).
+const PILL_H: f32 = 28.0;
+/// `Ui::scroll` ids: the page, the search results, the list of pages.
 const PANE: u64 = 10;
 const RESULTS: u64 = 11;
+const NAV_LIST: u64 = 12;
 /// A search jump outlines its row this long.
 const FLASH: Duration = Duration::from_millis(1400);
 /// City search starts this long after the last key.
@@ -49,83 +60,64 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tab {
-    General,
     Appearance,
-    /// Game mode and the performance switches that matter while playing.
-    Gaming,
+    Dock,
     Widgets,
     Modules,
+    General,
+    Keys,
+    /// Game mode, power saving and the graphics card.
+    Performance,
     Advanced,
     About,
 }
 
-/// The sidebar (`NAV` in SettingsModal.tsx), the report tab replaced by About (the version).
-const NAV: [(&str, &[Tab]); 4] = [
-    ("settings.group.general", &[Tab::General]),
-    ("settings.group.appearance", &[Tab::Appearance, Tab::Gaming]),
-    ("settings.group.widgets", &[Tab::Widgets, Tab::Modules]),
-    ("settings.group.system", &[Tab::Advanced, Tab::About]),
-];
-
-/// The tab's icon (`assets/settings/<tab>.png`, cut from the user's render by scripts/gen_settings_icons.py), by
-/// its icon-array key.
-const NAV_ICONS: [(Tab, &str, &[u8]); 7] = [
-    (Tab::General, "settings:general", include_bytes!("../assets/settings/general.png")),
-    (Tab::Appearance, "settings:appearance", include_bytes!("../assets/settings/appearance.png")),
-    (Tab::Gaming, "settings:gaming", include_bytes!("../assets/settings/gaming.png")),
-    (Tab::Widgets, "settings:widgets", include_bytes!("../assets/settings/widgets.png")),
-    (Tab::Modules, "settings:modules", include_bytes!("../assets/settings/modules.png")),
-    (Tab::Advanced, "settings:advanced", include_bytes!("../assets/settings/advanced.png")),
-    (Tab::About, "settings:about", include_bytes!("../assets/settings/about.png")),
-];
-
-fn nav_key(tab: Tab) -> &'static str {
-    NAV_ICONS.iter().find(|i| i.0 == tab).map_or("", |i| i.1)
-}
-
-/// The PNG behind a `settings:<tab>` icon key (decoded on the icon thread).
-pub fn nav_png(key: &str) -> Option<&'static [u8]> {
-    NAV_ICONS.iter().find(|i| i.1 == key).map(|i| i.2)
-}
-
-/// The colour of the tab's icon tile, drawn for the frame its picture takes to load.
-fn nav_tint(tab: Tab) -> [f32; 4] {
-    let (r, g, b) = match tab {
-        Tab::General => (0x8E, 0x8E, 0x93),
-        Tab::Appearance => (0x2C, 0x2C, 0x2E),
-        Tab::Gaming => (0x30, 0xB4, 0x50),
-        Tab::Widgets => (0x0A, 0x84, 0xFF),
-        Tab::Modules => (0xAF, 0x52, 0xDE),
-        Tab::Advanced => (0x63, 0x66, 0x70),
-        Tab::About => (0x5E, 0x9C, 0xF0),
-    };
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
-}
+/// The sidebar: what is on the bar, then the app itself.
+const NAV: [&[Tab]; 2] = [&[Tab::Appearance, Tab::Dock, Tab::Widgets, Tab::Modules], &[Tab::General, Tab::Keys, Tab::Performance, Tab::Advanced, Tab::About]];
 
 impl Tab {
-    /// A tab by its SettingsModal id (`--open-settings appearance`).
+    /// A page by its id (`--open-settings appearance`). The ids of the pages before them still open the page their
+    /// settings are on now: « general » was the dock and taskbar page.
     pub fn parse(id: &str) -> Option<Tab> {
         Some(match id {
-            "general" => Tab::General,
             "appearance" => Tab::Appearance,
-            "gaming" | "jeu" => Tab::Gaming,
+            "dock" | "general" => Tab::Dock,
             "widgets" => Tab::Widgets,
             "modules" => Tab::Modules,
+            "system" => Tab::General,
+            "keys" => Tab::Keys,
+            "performance" | "gaming" | "jeu" => Tab::Performance,
             "advanced" => Tab::Advanced,
             "about" | "report" => Tab::About,
             _ => return None,
         })
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Tab::Appearance => "palette",
+            Tab::Dock => "bar",
+            Tab::Widgets => "layout-grid",
+            Tab::Modules => "puzzle",
+            Tab::General => "settings-2",
+            Tab::Keys => "keyboard",
+            Tab::Performance => "zap",
+            Tab::Advanced => "sliders-horizontal",
+            Tab::About => "info",
+        }
     }
 }
 
 pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
     let key = match tab {
         Tab::About => return native(lang, Text::About),
-        Tab::Gaming => return lucent_core::i18n::bi(lang, "Mode gaming", "Gaming"),
-        Tab::General => "settings.tab.general",
-        Tab::Appearance => "settings.tab.appearance",
+        Tab::Keys => return bi(lang, "", "Shortcuts"),
+        Tab::Performance => return bi(lang, "", "Performance"),
+        Tab::Appearance => "settings.group.appearance",
+        Tab::Dock => "settings.dock",
         Tab::Widgets => "settings.tab.widgets",
         Tab::Modules => "settings.tab.modules",
+        Tab::General => "settings.group.general",
         Tab::Advanced => "settings.tab.advanced",
     };
     tr(lang, key)
@@ -137,21 +129,18 @@ pub fn tab_label(lang: Lang, tab: Tab) -> &'static str {
 enum Label {
     Key(&'static str),
     Native(Text),
-    /// Inline bilingual text (French, English) for new built-in rows.
-    Bi(&'static str, &'static str),
+    /// English text with its Chinese in `i18n/native.txt`.
+    En(&'static str),
     /// Proper names (accounts, brands).
     Raw(&'static str),
     /// « Clock {n} ».
     Clock(usize),
-    /// The per-screen bars section and its switch (`screens_text`).
-    Screens,
+    /// The per-screen bars switch (`screens_text`).
     PerScreen,
     /// Hidden icons panel size (`tray_size_text`).
     TrayIconSize,
     /// Hidden icons card scale (`tray_flyout_text`): 0 the follow-the-bar switch, 1 the size slider.
     TrayFlyout(usize),
-    /// The control takes the whole row.
-    None,
 }
 
 impl Label {
@@ -159,14 +148,12 @@ impl Label {
         match self {
             Label::Key(k) => tr(lang, k).to_string(),
             Label::Native(t) => native(lang, t).to_string(),
-            Label::Bi(fr, en) => lucent_core::i18n::bi(lang, fr, en).to_string(),
+            Label::En(en) => bi(lang, "", en).to_string(),
             Label::Raw(s) => s.to_string(),
             Label::Clock(n) => ui_fill(lang, "settings.clockN", &[("n", &(n + 1).to_string())]),
-            Label::Screens => screens_text(lang, 0).to_string(),
             Label::PerScreen => screens_text(lang, 1).to_string(),
             Label::TrayIconSize => tray_size_text(lang, 0).to_string(),
             Label::TrayFlyout(n) => tray_flyout_text(lang, n).to_string(),
-            Label::None => String::new(),
         }
     }
 }
@@ -189,7 +176,7 @@ fn tray_flyout_text(lang: Lang, which: usize) -> &'static str {
     t[which]
 }
 
-/// Per-screen bars: 0 the section, 1 the switch, 2 « All bars », 3 « Screen » (followed by its number).
+/// Per-screen bars: 1 the switch, 2 « All bars », 3 « Screen » (followed by its number).
 fn screens_text(lang: Lang, which: usize) -> &'static str {
     let t: [&str; 4] = match lang {
         Lang::Zh => ["每个屏幕的栏", "每个屏幕使用不同的栏", "所有栏", "屏幕"],
@@ -205,7 +192,6 @@ type SetS = fn(&mut Settings, &str);
 type GetF = fn(&Settings) -> f64;
 type SetF = fn(&mut Settings, f64);
 type Name = fn(Lang, &str) -> String;
-type Dot = fn(&str) -> Rgba;
 type Fmt = fn(Lang, f64) -> String;
 type InfoFn = fn(&Ctx) -> String;
 
@@ -233,25 +219,43 @@ enum Cmd {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Custom {
-    Modules,
-    Recipes,
-    Weather,
-    /// « All bars · Screen 1 · Screen 2 »: which bar Appearance edits.
+    /// « All bars · Screen 1 · Screen 2 »: which bar these pages edit.
     Screens,
+    /// The bar as it looks now, on a day and a night sky once each has its theme; a click picks the one being edited.
+    Stage,
+    /// Every theme, for the one being edited.
+    Themes,
+    /// The themes from before the stones, folded.
+    OldThemes,
+    GlassStyle,
+    Tints,
+    Font,
+    Weather,
     /// Continuous pixel slider for Hidden Icons size (opens the live flyout on the dock).
     TraySize,
+    SaveRecipe,
+    /// The user's own recipes.
+    Presets,
+    Recipes,
+    Modules,
+    About,
 }
 
 #[derive(Clone, Copy)]
 enum Ctl {
     Toggle(GetB, SetB),
-    /// Segmented pills (wrapped onto lines when they do not fit): stored values, their names, an optional swatch.
-    Seg { values: &'static [&'static str], get: GetS, set: SetS, name: Name, dot: Option<Dot> },
+    /// Segments (on more lines when they do not fit): stored values and their names.
+    Seg { values: &'static [&'static str], get: GetS, set: SetS, name: Name },
+    /// Colours; the empty one is « Auto ».
+    Dots { values: &'static [&'static str], get: GetS, set: SetS },
     Slider { get: GetF, set: SetF, min: f64, max: f64, step: f64, fmt: Fmt },
-    Text(Field),
-    Pair(Field, Field),
+    /// Text fields and their widths.
+    Text(Field, f32),
+    Pair(Field, Field, [f32; 2]),
     Actions(&'static [(Label, Cmd)]),
     Info(InfoFn, Option<(Label, Cmd)>),
+    /// The keys of a shortcut.
+    Keys(&'static [Label]),
     Custom(Custom),
 }
 
@@ -263,6 +267,36 @@ struct Row {
     hint: Option<&'static str>,
     ctl: Ctl,
     show: GetB,
+    /// Belongs to the setting above it.
+    sub: bool,
+    /// The control goes under its label, over the whole width.
+    full: bool,
+    /// The label is for search and the screen reader: the control shows what it is by itself.
+    bare: bool,
+    /// Two of these share a line.
+    half: bool,
+}
+
+impl Row {
+    fn when(&mut self, show: GetB) -> &mut Row {
+        self.show = show;
+        self
+    }
+
+    fn sub(&mut self) -> &mut Row {
+        self.sub = true;
+        self
+    }
+
+    fn full(&mut self) -> &mut Row {
+        self.full = true;
+        self
+    }
+
+    fn bare(&mut self) -> &mut Row {
+        (self.full, self.bare) = (true, true);
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -294,13 +328,17 @@ impl B {
 
     fn row(&mut self, label: Label, hint: Option<&'static str>, ctl: Ctl) -> &mut Row {
         let sec = self.t.secs.len() - 1;
-        self.t.rows.push(Row { tab: self.tab, sec, label, hint, ctl, show: |_| true });
+        self.t.rows.push(Row { tab: self.tab, sec, label, hint, ctl, show: |_| true, sub: false, full: false, bare: false, half: false });
         self.t.rows.last_mut().expect("just pushed")
+    }
+
+    fn custom(&mut self, label: Label, k: Custom) -> &mut Row {
+        self.row(label, None, Ctl::Custom(k))
     }
 }
 
 fn seg(values: &'static [&'static str], get: GetS, set: SetS, name: Name) -> Ctl {
-    Ctl::Seg { values, get, set, name, dot: None }
+    Ctl::Seg { values, get, set, name }
 }
 
 const DOCK_SIZE_PRESETS: &[&str] = &["xs", "compact", "medium", "large"];
@@ -393,9 +431,11 @@ fn lang_name(code: &str) -> &'static str {
     }
 }
 
-const THEMES: [&str; 13] = ["liquid-glass", "matte-glass", "beige", "obsidian", "cobalt", "purple", "teal", "frost", "rose", "orange", "cerulean", "black", "transparent"];
+/// The glass ones, then the stones from light to dark.
+const THEMES: [&str; 13] = ["liquid-glass", "matte-glass", "transparent", "frost", "beige", "orange", "rose", "purple", "cobalt", "cerulean", "teal", "obsidian", "black"];
+const GLASSES: usize = 3;
 /// The colours from before the stones, named like the new ones.
-const OLD_THEMES: [&str; 9] = ["old-beige", "old-obsidian", "old-cobalt", "old-purple", "old-teal", "old-frost", "old-rose", "old-orange", "old-cerulean"];
+const OLD_THEMES: [&str; 9] = ["old-frost", "old-beige", "old-orange", "old-rose", "old-purple", "old-cobalt", "old-cerulean", "old-teal", "old-obsidian"];
 const TINTS: [&str; 8] = ["clear", "azure", "violet", "mint", "smoke", "rose", "amber", "ocean"];
 /// shortcut: a few system accent swatches instead of the WebView's free colour input; a custom colour saved by the
 /// Tauri app is kept (no swatch selected) until one is picked.
@@ -412,9 +452,9 @@ fn day_night_key(v: &str) -> &'static str {
     }
 }
 
-fn theme_dot(v: &str) -> Rgba {
-    let c = theme::theme(v, "#0A84FF").surface;
-    [c[0], c[1], c[2], 1.0]
+/// A theme's name; an old one is named like the new one that took its place.
+fn theme_name(lang: Lang, v: &str) -> String {
+    dk(lang, &format!("theme.{}.name", v.trim_start_matches("old-")), v)
 }
 
 /// Text colours of the bar; the first is the theme's own.
@@ -483,11 +523,6 @@ pub(crate) fn apply_style(s: &mut Settings, id: &str) {
     }
 }
 
-fn tint_dot(v: &str) -> Rgba {
-    theme::tint_palette(v).map_or([0.92, 0.94, 0.97, 1.0], |p| [p[0][0], p[0][1], p[0][2], 1.0])
-}
-
-/// JAKIM e-Solat zones by state (« SGR01 » + its districts), checked against e-Solat on 2026-12-12.
 fn clock_label<const N: usize>(s: &Settings) -> String {
     s.world_clocks.get(N).map(|c| c.label.clone()).unwrap_or_default()
 }
@@ -616,24 +651,21 @@ fn data_dir() -> String {
 
 #[allow(clippy::too_many_lines)]
 fn build() -> Table {
-    use Label::{Clock, Key as K, Native, Raw};
-    let mut b = B { t: Table { rows: Vec::new(), secs: Vec::new() }, tab: Tab::General };
-    let dock_height = Ctl::Slider {
-        get: Settings::dock_content_height,
-        set: set_dock_height_from_dial,
-        min: MIN_BAR_HEIGHT,
-        max: MAX_BAR_HEIGHT,
-        step: 1.0,
-        fmt: px,
-    };
+    use Label::{Clock, En, Key as K, Native, Raw};
+    let mut b = B { t: Table { rows: Vec::new(), secs: Vec::new() }, tab: Tab::Appearance };
     macro_rules! toggle {
         ($($f:ident).+) => {
             Ctl::Toggle(|s| s.$($f).+, |s, v| s.$($f).+ = v)
         };
     }
+    macro_rules! slider {
+        ($($f:ident).+, $lo:expr, $hi:expr, $step:expr, $fmt:expr) => {
+            Ctl::Slider { get: |s| s.$($f).+, set: |s, v| s.$($f).+ = v, min: $lo, max: $hi, step: $step, fmt: $fmt }
+        };
+    }
     macro_rules! text {
         ($ph:expr, $($f:ident).+) => {
-            Ctl::Text(Field { get: |s| s.$($f).+.clone(), set: |s, v| s.$($f).+ = v.trim().into(), placeholder: $ph })
+            Field { get: |s| s.$($f).+.clone(), set: |s, v| s.$($f).+ = v.trim().into(), placeholder: $ph }
         };
     }
     // A number field, clamped; anything that is not a number leaves the setting as it was.
@@ -651,12 +683,100 @@ fn build() -> Table {
         };
     }
 
-    // ------------------------------------------------ General
-    b.sec(K("settings.dock"), None);
-    b.row(Label::None, None, Ctl::Custom(Custom::Screens));
-    // shortcut: left / right columns are not drawn by the native dock yet (a horizontal capsule only); they stay out
-    // of the choice until the vertical layout lands.
+    // ------------------------------------------------ Appearance
+    b.sec(En("Theme"), None);
+    b.custom(En("Editing"), Custom::Screens);
+    b.custom(En("Preview"), Custom::Stage).bare();
+    // « Thème jour et nuit »: two themes, switched with Windows' mode or the sun (`appearance` keeps them in step).
+    b.row(K("settings.dayNight"), Some("settings.dayNightHint"), seg(&DAY_NIGHT, |s| s.auto_theme.clone(), |s, v| s.auto_theme = v.into(), |l, v| tr(l, day_night_key(v)).into()));
+    b.row(K("settings.surface"), Some("settings.surfaceDesc"), Ctl::Custom(Custom::Themes)).bare();
+    b.row(K("settings.oldThemes"), Some("settings.oldThemesHint"), Ctl::Custom(Custom::OldThemes)).bare();
+
+    b.sec(En("Glass"), None);
+    b.row(K("settings.glassStyle"), Some("settings.glassStyleHint"), Ctl::Custom(Custom::GlassStyle)).full();
+    // Same ranges as SettingsModal's dials and the core's load-time clamps (8..34 px, 50..200 %).
+    b.row(K("settings.frost"), Some("settings.frostHint"), slider!(glass_frost_level, 0.0, 1.0, 0.05, pct));
+    b.row(K("settings.refraction"), Some("settings.refractionHint"), slider!(glass_refraction, 0.5, 2.0, 0.05, pct));
+    b.row(K("settings.glassTint"), None, Ctl::Custom(Custom::Tints)).full();
+
+    b.sec(En("Color and font"), None);
+    b.row(K("settings.accent"), None, Ctl::Dots { values: &ACCENTS, get: |s| s.accent.to_ascii_uppercase(), set: |s, v| s.accent = v.into() });
+    b.row(En("Any color"), None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg }).sub();
+    b.row(K("settings.accentWindows"), Some("settings.accentWindowsHint"), toggle!(accent_windows)).sub();
+    b.row(K("settings.barText"), None, Ctl::Dots { values: &BAR_TEXTS, get: |s| s.bar_text.to_ascii_uppercase(), set: |s, v| s.bar_text = v.into() });
+    b.custom(K("settings.font"), Custom::Font);
+
+    b.sec(En("Size and shape"), None);
+    b.row(
+        K("settings.size"),
+        None,
+        seg(
+            DOCK_SIZE_PRESETS,
+            |s| s.size.split_once('/').map_or(s.size.as_str(), |(size, _)| size).into(),
+            set_dock_size_preset,
+            |l, v| dk(l, &format!("size.{v}"), v),
+        ),
+    );
+    b.row(
+        K("settings.dockHeight"),
+        None,
+        Ctl::Slider { get: Settings::dock_content_height, set: set_dock_height_from_dial, min: MIN_BAR_HEIGHT, max: MAX_BAR_HEIGHT, step: 1.0, fmt: px },
+    );
+    b.row(
+        K("settings.dockExtraHeight"),
+        None,
+        Ctl::Slider { get: Settings::dock_extra_height, set: Settings::set_dock_extra_height, min: 0.0, max: MAX_BAR_EXTRA, step: 1.0, fmt: px },
+    );
+    b.row(K("settings.dockRadius"), Some("settings.dockRadiusHint"), slider!(dock_radius, 8.0, 34.0, 1.0, px));
+    b.row(K("settings.barOutline"), None, toggle!(bar_outline));
+    b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
+
+    b.sec(En("Icon motion"), None);
+    b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
+    b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
+    b.row(K("settings.iconMagnifyInPlace"), Some("settings.iconMagnifyInPlaceHint"), toggle!(icon_magnify_in_place)).sub().when(|s| s.icon_magnify);
+    b.row(K("settings.dimMinimized"), Some("settings.dimMinimizedHint"), toggle!(dim_minimized));
+    b.row(K("settings.minimizedOpacity"), None, slider!(minimized_opacity, 0.2, 1.0, 0.04, pct)).sub().when(|s| s.dim_minimized);
+
+    b.sec(Native(Text::StartButton), None);
+    b.row(En("Icon"), None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]));
+    b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));
+    b.row(Native(Text::ButtonWidth), None, slider!(start_button_width, 1.0, 20.0, 0.25, |l, v| format!("×{}", format::max_decimal(l, v, 2))));
+
+    b.sec(En("More"), None);
+    b.row(Label::PerScreen, Some("settings.perScreenHint"), toggle!(bars_per_screen));
+    b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
+    b.row(K("settings.screenshotDock"), Some("settings.screenshotDockHint"), toggle!(screenshot_dock)).sub().when(|s| !s.capture_visible);
+    b.row(K("settings.legacy"), Some("settings.legacyHint"), Ctl::Toggle(|s| s.legacy_mode, set_legacy));
+
+    // ------------------------------------------------ Dock
+    b.tab = Tab::Dock;
+    b.sec(En("Position and style"), None);
+    b.custom(En("Editing"), Custom::Screens);
     b.row(K("settings.position"), Some("settings.dragHint"), seg(&["bottom", "top", "left", "right"], |s| s.position.clone(), |s, v| s.position = v.into(), |l, v| dk(l, &format!("menu.{v}"), v)));
+    b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
+    b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
+    b.row(
+        K("settings.barStyle"),
+        Some("settings.barStyleHint"),
+        seg(
+            &["floating", "full", "adaptive"],
+            |s| (if s.adaptive_bar { "adaptive" } else if s.full_width { "full" } else { "floating" }).into(),
+            |s, v| (s.full_width, s.adaptive_bar) = (v == "full", v == "adaptive"),
+            |l, v| {
+                tr(l, match v {
+                    "full" => "settings.barFull",
+                    "adaptive" => "settings.barAdaptive",
+                    _ => "settings.barFloating",
+                })
+                .into()
+            },
+        ),
+    );
+    b.row(K("settings.adaptiveKeepStretched"), Some("settings.adaptiveKeepStretchedHint"), toggle!(adaptive_keep_stretched)).sub().when(|s| s.adaptive_bar);
+    b.row(K("settings.adaptiveSplitStretch"), Some("settings.adaptiveSplitStretchHint"), toggle!(adaptive_split_stretch)).sub().when(|s| s.adaptive_bar);
+
+    b.sec(En("Show and hide"), None);
     b.row(
         K("settings.visibility"),
         Some("settings.autoHideDockHint"),
@@ -690,19 +810,13 @@ fn build() -> Table {
             .into()
         }),
     )
-    .show = |s| s.auto_hide_dock || s.desktop_only;
-    b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
-    b.row(K("settings.dockSnap"), None, toggle!(dock_snap));
-    b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
-    b.row(
-        K("settings.attentionStyle"),
-        None,
-        seg(&["flash", "bounce"], |s| s.app_attention_style.clone(), |s, v| s.app_attention_style = v.into(), |l, v| {
-            tr(l, if v == "bounce" { "settings.attentionBounce" } else { "settings.attentionFlash" }).into()
-        }),
-    )
-    .show = |s| s.app_attention_flash;
+    .sub()
+    .when(|s| s.auto_hide_dock || s.desktop_only);
     b.row(K("settings.desktopOnly"), Some("settings.desktopOnlyHint"), toggle!(desktop_only));
+    b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
+    b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
+
+    b.sec(En("Windows and screens"), None);
     b.row(
         K("settings.windowOverlap"),
         Some("settings.windowOverlapHint"),
@@ -713,230 +827,57 @@ fn build() -> Table {
             }
         }, |l, v| tr(l, if v == "reserve" { "settings.overlapReserve" } else { "settings.overlapFloat" }).into()),
     );
-    b.row(
-        K("settings.barStyle"),
-        Some("settings.barStyleHint"),
-        seg(
-            &["floating", "full", "adaptive"],
-            |s| (if s.adaptive_bar { "adaptive" } else if s.full_width { "full" } else { "floating" }).into(),
-            |s, v| (s.full_width, s.adaptive_bar) = (v == "full", v == "adaptive"),
-            |l, v| {
-                tr(l, match v {
-                    "full" => "settings.barFull",
-                    "adaptive" => "settings.barAdaptive",
-                    _ => "settings.barFloating",
-                })
-                .into()
-            },
-        ),
-    );
-    b.row(K("settings.adaptiveKeepStretched"), Some("settings.adaptiveKeepStretchedHint"), toggle!(adaptive_keep_stretched)).show = |s| s.adaptive_bar;
-    b.row(K("settings.autoBalanceSearch"), Some("settings.autoBalanceSearchHint"), toggle!(auto_balance_search));
-    b.row(K("settings.adaptiveSplitStretch"), Some("settings.adaptiveSplitStretchHint"), toggle!(adaptive_split_stretch)).show = |s| s.adaptive_bar;
-    b.row(K("settings.dockOffset"), Some("settings.dockOffsetHint"), Ctl::Slider { get: |s| s.dock_offset.min(48.0), set: |s, v| s.dock_offset = v, min: 0.0, max: 48.0, step: 1.0, fmt: px });
-    b.row(K("settings.windowGap"), Some("settings.windowGapHint"), Ctl::Slider { get: |s| s.window_gap, set: |s, v| s.window_gap = v, min: 0.0, max: 48.0, step: 1.0, fmt: px }).show =
-        |s| s.reserves_space() && s.taskbar_mode != "native";
-    b.row(K("settings.dockHeight"), None, dock_height);
-    b.row(
-        K("settings.dockExtraHeight"),
-        None,
-        Ctl::Slider { get: Settings::dock_extra_height, set: Settings::set_dock_extra_height, min: 0.0, max: MAX_BAR_EXTRA, step: 1.0, fmt: px },
-    );
+    b.row(K("settings.windowGap"), Some("settings.windowGapHint"), slider!(window_gap, 0.0, 48.0, 1.0, px)).sub().when(|s| s.reserves_space() && s.taskbar_mode != "native");
     b.row(K("settings.allMonitors"), Some("settings.allMonitorsHint"), toggle!(dock_all_monitors));
-    b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).show = |s| s.dock_all_monitors;
-    b.row(K("settings.hideFullscreen"), Some("settings.hideFullscreenHint"), toggle!(hide_on_fullscreen));
-    b.row(K("settings.hideMaximized"), None, toggle!(hide_on_maximized));
-    b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).show = |s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode);
+    b.row(K("settings.glassAllMonitors"), Some("settings.glassAllMonitorsHint"), toggle!(glass_all_monitors)).sub().when(|s| s.dock_all_monitors);
+    b.row(K("settings.keepOtherScreens"), Some("settings.keepOtherScreensHint"), toggle!(keep_other_screens)).sub().when(|s| s.dock_all_monitors && (s.hide_on_fullscreen || s.game_mode));
 
-    b.sec(K("settings.taskbar"), Some("settings.taskbarDesc"));
-    b.row(K("settings.appPreviewControls"), Some("settings.appPreviewControlsHint"), toggle!(app_preview_controls));
-    b.row(
-        K("settings.nativeTaskbar"),
-        None,
-        seg(&["completely_hidden", "auto_hide", "native"], |s| s.taskbar_mode.clone(), |s, v| s.taskbar_mode = v.into(), |l, v| {
-            tr(
-                l,
-                match v {
-                    "completely_hidden" => "settings.taskbar.hidden",
-                    "auto_hide" => "settings.taskbar.autoHide",
-                    _ => "settings.taskbar.keep",
-                },
-            )
-            .into()
-        }),
-    );
-
-    b.sec(K("settings.group.general"), None);
-    b.row(K("settings.language"), Some("settings.languageHint"), seg(&LANG_CODES, |s| Lang::parse(&s.language).code().into(), |s, v| s.language = v.into(), |_, v| lang_name(v).into()));
-    b.row(
-        K("settings.dateFormat"),
-        Some("settings.dateFormatHint"),
-        seg(&["auto", "dmy", "mdy", "ymd"], |s| s.date_format.clone(), |s, v| s.date_format = v.into(), |l, v| match v {
-            "dmy" => "DD/MM/YYYY".into(),
-            "mdy" => "MM/DD/YYYY".into(),
-            "ymd" => "YYYY-MM-DD".into(),
-            _ => tr(l, "settings.timeAuto").into(),
-        }),
-    );
-    b.row(
-        K("settings.timeFormat"),
-        Some("settings.timeFormatHint"),
-        seg(&["auto", "12h", "24h"], |s| s.time_format.clone(), |s, v| s.time_format = v.into(), |l, v| {
-            tr(
-                l,
-                match v {
-                    "12h" => "settings.time12",
-                    "24h" => "settings.time24",
-                    _ => "settings.timeAuto",
-                },
-            )
-            .into()
-        }),
-    );
-    b.row(K("settings.showSeconds"), Some("settings.showSecondsHint"), toggle!(show_seconds));
-    // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
-    b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
-    // One lone Win press cannot do both.
-    b.row(
-        K("settings.winKeyMenu"),
-        Some("settings.winKeyMenuHint"),
-        Ctl::Toggle(|s| s.win_key_menu, |s, v| {
-            s.win_key_menu = v;
-            s.win_key_search &= !v;
-        }),
-    );
-    b.row(
-        K("settings.winKeySearch"),
-        Some("settings.winKeySearchHint"),
-        Ctl::Toggle(|s| s.win_key_search, |s, v| {
-            s.win_key_search = v;
-            s.win_key_menu &= !v;
-        }),
-    );
-    b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
-    b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).show = |s| s.alt_tab;
-    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
-    b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
-    b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
-
-    // ------------------------------------------------ Appearance
-    b.tab = Tab::Appearance;
-    b.sec(Label::Screens, None);
-    b.row(Label::PerScreen, None, toggle!(bars_per_screen));
-    b.row(Label::None, None, Ctl::Custom(Custom::Screens));
-    b.sec(K("settings.glassCard"), None);
-    b.row(K("settings.glassStyle"), Some("settings.glassStyleHint"), seg(&STYLE_IDS, |s| style_of(s).unwrap_or_default().into(), apply_style, |l, v| dk(l, &format!("style.{v}"), if v == "aura" { "Aura" } else { v })));
-    b.row(
-        K("settings.surface"),
-        Some("settings.surfaceDesc"),
-        Ctl::Seg {
-            values: &THEMES,
-            get: |s| s.theme.clone(),
-            set: |s, v| s.theme = v.into(),
-            name: |l, v| dk(l, &format!("theme.{v}.name"), v),
-            dot: Some(|v| {
-                let c = theme::theme(v, "#0A84FF").surface;
-                [c[0], c[1], c[2], 1.0]
-            }),
-        },
-    );
-    // « Thème jour et nuit »: two themes, switched with Windows' mode or the sun (`appearance` keeps them in step).
-    b.row(K("settings.dayNight"), Some("settings.dayNightHint"), seg(&DAY_NIGHT, |s| s.auto_theme.clone(), |s, v| s.auto_theme = v.into(), |l, v| tr(l, day_night_key(v)).into()));
-    b.row(K("settings.dayTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.day_theme.clone(), set: |s, v| s.day_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
-        .show = |s| s.auto_theme != "off";
-    b.row(K("settings.nightTheme"), None, Ctl::Seg { values: &THEMES, get: |s| s.night_theme.clone(), set: |s, v| s.night_theme = v.into(), name: |l, v| dk(l, &format!("theme.{v}.name"), v), dot: Some(theme_dot) })
-        .show = |s| s.auto_theme != "off";
-    b.row(
-        K("settings.oldThemes"),
-        Some("settings.oldThemesHint"),
-        Ctl::Seg {
-            values: &OLD_THEMES,
-            get: |s| s.theme.clone(),
-            set: |s, v| s.theme = v.into(),
-            name: |l, v| dk(l, &format!("theme.{}.name", v.trim_start_matches("old-")), v),
-            dot: Some(|v| theme::theme(v, "#0A84FF").surface),
-        },
-    );
-    b.row(K("settings.legacy"), Some("settings.legacyHint"), Ctl::Toggle(|s| s.legacy_mode, set_legacy));
-    b.row(K("settings.font"), None, seg(&lucent_render::FONTS, |s| s.font.clone(), |s, v| s.font = v.into(), |_, v| v.into()));
-    b.row(K("settings.frost"), Some("settings.frostHint"), Ctl::Slider { get: |s| s.glass_frost_level, set: |s, v| s.glass_frost_level = v, min: 0.0, max: 1.0, step: 0.05, fmt: pct });
-    b.row(K("settings.dockRadius"), Some("settings.dockRadiusHint"), Ctl::Slider { get: |s| s.dock_radius, set: |s, v| s.dock_radius = v, min: 8.0, max: 34.0, step: 1.0, fmt: px });
-    // Same ranges as SettingsModal's dials and the core's load-time clamps (8..34 px, 50..200 %).
-    b.row(K("settings.refraction"), Some("settings.refractionHint"), Ctl::Slider { get: |s| s.glass_refraction, set: |s, v| s.glass_refraction = v, min: 0.5, max: 2.0, step: 0.05, fmt: pct });
-    b.row(
-        K("settings.glassTint"),
-        Some("settings.glassTintHint"),
-        Ctl::Seg { values: &TINTS, get: |s| s.glass_tint.clone(), set: |s, v| s.glass_tint = v.into(), name: |l, v| dk(l, &format!("tint.{v}"), v), dot: Some(tint_dot) },
-    );
-    b.row(
-        K("settings.accent"),
-        None,
-        Ctl::Seg { values: &ACCENTS, get: |s| s.accent.to_ascii_uppercase(), set: |s, v| s.accent = v.into(), name: |_, _| String::new(), dot: Some(|v| theme::hex(v).unwrap_or([1.0; 4])) },
-    );
-    // The whole spectrum under the swatches: a rainbow track, any hue.
-    b.row(Label::None, None, Ctl::Slider { get: accent_hue, set: |s, v| s.accent = hue_hex(v), min: 0.0, max: 359.0, step: 1.0, fmt: deg });
-    b.row(K("settings.accentWindows"), Some("settings.accentWindowsHint"), toggle!(accent_windows));
-    b.row(
-        K("settings.barText"),
-        None,
-        Ctl::Seg {
-            values: &BAR_TEXTS,
-            get: |s| s.bar_text.to_ascii_uppercase(),
-            set: |s, v| s.bar_text = v.into(),
-            name: |l, v| if v.is_empty() { tr(l, "settings.timeAuto").into() } else { String::new() },
-            dot: Some(|v| theme::hex(v).unwrap_or([0.5, 0.5, 0.5, 1.0])),
-        },
-    );
-    b.row(
-        K("settings.size"),
-        None,
-        seg(
-            DOCK_SIZE_PRESETS,
-            |s| s.size.split_once('/').map_or(s.size.as_str(), |(size, _)| size).into(),
-            set_dock_size_preset,
-            |l, v| dk(l, &format!("size.{v}"), v),
-        ),
-    );
-    b.row(K("settings.dockHeight"), None, dock_height);
-    b.row(K("sysmenu.bulge"), Some("sysmenu.bulgeHint"), toggle!(glass_bulge));
-    b.row(K("settings.iconMagnify"), Some("settings.iconMagnifyHint"), toggle!(icon_magnify));
-    b.row(K("settings.iconMagnifyInPlace"), Some("settings.iconMagnifyInPlaceHint"), toggle!(icon_magnify_in_place)).show = |s| s.icon_magnify;
-    b.row(K("settings.dimMinimized"), Some("settings.dimMinimizedHint"), toggle!(dim_minimized));
-    b.row(K("settings.minimizedOpacity"), None, Ctl::Slider { get: |s| s.minimized_opacity, set: |s, v| s.minimized_opacity = v, min: 0.2, max: 1.0, step: 0.04, fmt: pct }).show = |s| s.dim_minimized;
-    b.row(K("sysmenu.clear"), Some("settings.clearHint"), toggle!(clear_mode));
-    b.row(K("settings.barOutline"), None, toggle!(bar_outline));
-    b.row(K("sysmenu.captureVisible"), Some("sysmenu.captureVisibleHint"), toggle!(capture_visible));
-    b.row(K("settings.screenshotDock"), Some("settings.screenshotDockHint"), toggle!(screenshot_dock)).show = |s| !s.capture_visible;
-    b.sec(Native(Text::StartButton), None);
-    b.row(Label::None, None, Ctl::Actions(&[(K("startbtn.change"), Cmd::StartImage), (K("startbtn.windows"), Cmd::UseWindowsLogo), (K("startbtn.reset"), Cmd::ResetStartImage)]));
-    b.row(K("frame.fit"), None, seg(&["cover", "contain"], |s| s.start_button_fit.clone(), |s, v| s.start_button_fit = v.into(), |l, v| dk(l, &format!("frame.{v}"), v)));
-    b.row(
-        Native(Text::ButtonWidth),
-        None,
-        Ctl::Slider { get: |s| s.start_button_width, set: |s, v| s.start_button_width = v, min: 1.0, max: 20.0, step: 0.25, fmt: |l, v| format!("×{}", format::max_decimal(l, v, 2)) },
-    );
-
-    // ------------------------------------------------ Widgets
-    // ------------------------------------------------ Gaming
-    b.tab = Tab::Gaming;
-    b.sec(K("settings.gamePerformance"), None);
-    b.row(K("settings.gameMode"), None, toggle!(game_mode));
-    b.row(K("settings.ecoMode"), Some("settings.ecoModeHint"), toggle!(eco_mode));
-
-    b.tab = Tab::Widgets;
-    b.sec(K("settings.addWidgets"), Some("settings.addWidgetsDesc"));
-    b.row(Label::None, None, Ctl::Custom(Custom::Screens));
-    b.row(Label::None, None, Ctl::Actions(&[(K("menu.addWidgets"), Cmd::Picker)]));
-    b.sec(K("settings.dock"), None);
-    b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
-    b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
+    b.sec(En("App icons"), None);
+    b.row(K("settings.splitOpenApps"), Some("settings.splitOpenAppsHint"), toggle!(split_open_apps));
     b.row(K("settings.appsScope"), Some("settings.appsScopeHint"), seg(&["all", "monitor"], |s| s.apps_scope.clone(), |s, v| s.apps_scope = v.into(), |l, v| dk(l, &format!("settings.appsScope.{v}"), v)));
     b.row(
         K("settings.appsMax"),
         Some("settings.appsMaxHint"),
         seg(&["0", "4", "6", "8", "10", "12"], |s| s.apps_max.to_string(), |s, v| s.apps_max = v.parse().unwrap_or(0), |l, v| if v == "0" { tr(l, "settings.appsMax.all").into() } else { v.into() }),
     );
-    b.row(K("settings.volumeStep"), None, Ctl::Slider { get: |s| s.volume_step, set: |s, v| s.volume_step = v, min: 1.0, max: 20.0, step: 1.0, fmt: |_, v| format!("{} %", v.round()) });
+    b.row(K("settings.appPreviewControls"), Some("settings.appPreviewControlsHint"), toggle!(app_preview_controls));
+    b.row(K("settings.appAttentionFlash"), None, toggle!(app_attention_flash));
+    b.row(
+        K("settings.attentionStyle"),
+        None,
+        seg(&["flash", "bounce"], |s| s.app_attention_style.clone(), |s, v| s.app_attention_style = v.into(), |l, v| {
+            tr(l, if v == "bounce" { "settings.attentionBounce" } else { "settings.attentionFlash" }).into()
+        }),
+    )
+    .sub()
+    .when(|s| s.app_attention_flash);
+
+    b.sec(K("settings.taskbar"), Some("settings.taskbarDesc"));
+    b.row(
+        K("settings.nativeTaskbar"),
+        None,
+        seg(&["completely_hidden", "auto_hide", "native"], |s| s.taskbar_mode.clone(), |s, v| s.taskbar_mode = v.into(), |l, v| {
+            tr(l, match v {
+                "completely_hidden" => "settings.taskbar.hidden",
+                "auto_hide" => "settings.taskbar.autoHide",
+                _ => "settings.taskbar.keep",
+            })
+            .into()
+        }),
+    );
+    b.row(K("settings.desktopDoubleClickIcons"), None, toggle!(desktop_double_click_icons));
+
+    // ------------------------------------------------ Widgets
+    b.tab = Tab::Widgets;
+    b.sec(En("Widgets on the bar"), None);
+    b.custom(En("Editing"), Custom::Screens);
+    b.row(K("settings.addWidgets"), Some("settings.addWidgetsDesc"), Ctl::Actions(&[(K("menu.addWidgets"), Cmd::Picker)]));
+    b.row(K("settings.lockWidgets"), Some("settings.lockWidgetsHint"), toggle!(lock_widgets));
+    b.row(K("settings.lockBarSize"), Some("settings.lockBarSizeHint"), toggle!(lock_bar_size));
+    b.row(K("settings.autoBalanceSearch"), Some("settings.autoBalanceSearchHint"), toggle!(auto_balance_search));
+    b.row(K("settings.volumeStep"), None, slider!(volume_step, 1.0, 20.0, 1.0, |_, v| format!("{} %", v.round())));
+
+    b.sec(En("Hidden icons"), None);
     b.row(
         Label::TrayIconSize,
         None,
@@ -957,31 +898,10 @@ fn build() -> Table {
             },
         ),
     );
-    b.row(Label::None, None, Ctl::Custom(Custom::TraySize));
+    b.custom(En("Exact size"), Custom::TraySize).sub();
     b.row(Label::TrayFlyout(0), None, toggle!(tray_flyout_follow_bar));
-    b.row(
-        Label::TrayFlyout(1),
-        None,
-        Ctl::Slider { get: |s| s.tray_flyout_scale, set: |s, v| s.tray_flyout_scale = v, min: MIN_TRAY_FLYOUT_SCALE, max: MAX_TRAY_FLYOUT_SCALE, step: 0.05, fmt: pct },
-    )
-    .show = |s| !s.tray_flyout_follow_bar;
-    b.sec(K("settings.weather"), Some("settings.weatherDesc"));
-    b.row(K("weather.searchCity"), None, Ctl::Custom(Custom::Weather));
-    b.row(K("settings.cityLabel"), None, text!("Paris", providers.weather_city));
-    b.row(
-        K("settings.latLon"),
-        None,
-        Ctl::Pair(number!("48.85", -90.0, 90.0, f64, providers.weather_latitude), number!("2.35", -180.0, 180.0, f64, providers.weather_longitude)),
-    );
-    b.row(
-        K("settings.units"),
-        None,
-        seg(&["c", "f"], |s| (if s.providers.weather_fahrenheit { "f" } else { "c" }).into(), |s, v| s.providers.weather_fahrenheit = v == "f", |_, v| (if v == "f" { "°F" } else { "°C" }).into()),
-    );
-    b.sec(K("settings.worldClocks"), Some("settings.worldClocksDesc"));
-    b.row(Clock(0), None, Ctl::Pair(Field { get: clock_label::<0>, set: set_clock_label::<0>, placeholder: "NYC" }, Field { get: clock_zone::<0>, set: set_clock_zone::<0>, placeholder: "America/New_York" }));
-    b.row(Clock(1), None, Ctl::Pair(Field { get: clock_label::<1>, set: set_clock_label::<1>, placeholder: "LDN" }, Field { get: clock_zone::<1>, set: set_clock_zone::<1>, placeholder: "Europe/London" }));
-    b.row(Clock(2), None, Ctl::Pair(Field { get: clock_label::<2>, set: set_clock_label::<2>, placeholder: "TYO" }, Field { get: clock_zone::<2>, set: set_clock_zone::<2>, placeholder: "Asia/Tokyo" }));
+    b.row(Label::TrayFlyout(1), None, slider!(tray_flyout_scale, MIN_TRAY_FLYOUT_SCALE, MAX_TRAY_FLYOUT_SCALE, 0.05, pct)).sub().when(|s| !s.tray_flyout_follow_bar);
+
     b.sec(K("settings.quickToggles"), None);
     macro_rules! qt {
         ($id:literal, $label:expr) => {
@@ -994,6 +914,7 @@ fn build() -> Table {
                     s.quick_toggles.sort_by_key(order);
                 }
             }))
+            .half = true
         };
     }
     qt!("wifi", Raw("Wi-Fi"));
@@ -1003,18 +924,107 @@ fn build() -> Table {
     qt!("mic", K("settings.toggleMic"));
     qt!("saver", K("settings.toggleSaver"));
     qt!("dark", K("settings.toggleDark"));
-    b.sec(K("settings.pomodoro"), None);
-    b.row(K("settings.pomodoroMinutes"), None, Ctl::Pair(number!("25", 1, 180, u32, pomodoro_focus_minutes), number!("5", 1, 60, u32, pomodoro_break_minutes)));
 
-    // ------------------------------------------------ Modules & recipes
+    b.sec(K("settings.weather"), Some("settings.weatherDesc"));
+    b.custom(K("weather.searchCity"), Custom::Weather);
+    b.row(K("settings.cityLabel"), None, Ctl::Text(text!("Paris", providers.weather_city), 240.0));
+    b.row(
+        K("settings.latLon"),
+        None,
+        Ctl::Pair(number!("48.85", -90.0, 90.0, f64, providers.weather_latitude), number!("2.35", -180.0, 180.0, f64, providers.weather_longitude), [116.0, 116.0]),
+    );
+    b.row(
+        K("settings.units"),
+        None,
+        seg(&["c", "f"], |s| (if s.providers.weather_fahrenheit { "f" } else { "c" }).into(), |s, v| s.providers.weather_fahrenheit = v == "f", |_, v| (if v == "f" { "°F" } else { "°C" }).into()),
+    );
+
+    b.sec(K("settings.worldClocks"), Some("settings.worldClocksDesc"));
+    const CLOCK: [f32; 2] = [96.0, 176.0];
+    b.row(Clock(0), None, Ctl::Pair(Field { get: clock_label::<0>, set: set_clock_label::<0>, placeholder: "NYC" }, Field { get: clock_zone::<0>, set: set_clock_zone::<0>, placeholder: "America/New_York" }, CLOCK));
+    b.row(Clock(1), None, Ctl::Pair(Field { get: clock_label::<1>, set: set_clock_label::<1>, placeholder: "LDN" }, Field { get: clock_zone::<1>, set: set_clock_zone::<1>, placeholder: "Europe/London" }, CLOCK));
+    b.row(Clock(2), None, Ctl::Pair(Field { get: clock_label::<2>, set: set_clock_label::<2>, placeholder: "TYO" }, Field { get: clock_zone::<2>, set: set_clock_zone::<2>, placeholder: "Asia/Tokyo" }, CLOCK));
+
+    b.sec(K("settings.pomodoro"), None);
+    b.row(K("settings.pomodoroMinutes"), None, Ctl::Pair(number!("25", 1, 180, u32, pomodoro_focus_minutes), number!("5", 1, 60, u32, pomodoro_break_minutes), [86.0, 86.0]));
+
+    // ------------------------------------------------ Modules and recipes
     b.tab = Tab::Modules;
     b.sec(K("recipes.title"), Some("recipes.desc"));
-    b.row(Label::None, None, Ctl::Custom(Custom::Recipes));
+    b.custom(K("recipes.saveCurrent"), Custom::SaveRecipe);
+    b.custom(En("My recipes"), Custom::Presets).bare();
+    b.custom(En("Starter recipes"), Custom::Recipes).bare();
     b.sec(K("modules.title"), Some("modules.desc"));
-    b.row(Label::None, None, Ctl::Custom(Custom::Modules));
+    b.custom(K("modules.title"), Custom::Modules).bare();
 
-    // ------------------------------------------------ Advanced & shortcuts
-    b.tab = Tab::Advanced;
+    // ------------------------------------------------ General
+    b.tab = Tab::General;
+    b.sec(En("Language and time"), None);
+    b.row(K("settings.language"), Some("settings.languageHint"), seg(&LANG_CODES, |s| Lang::parse(&s.language).code().into(), |s, v| s.language = v.into(), |_, v| lang_name(v).into()));
+    b.row(
+        K("settings.dateFormat"),
+        Some("settings.dateFormatHint"),
+        seg(&["auto", "dmy", "mdy", "ymd"], |s| s.date_format.clone(), |s, v| s.date_format = v.into(), |l, v| match v {
+            "dmy" => "DD/MM/YYYY".into(),
+            "mdy" => "MM/DD/YYYY".into(),
+            "ymd" => "YYYY-MM-DD".into(),
+            _ => tr(l, "settings.timeAuto").into(),
+        }),
+    );
+    b.row(
+        K("settings.timeFormat"),
+        Some("settings.timeFormatHint"),
+        seg(&["auto", "12h", "24h"], |s| s.time_format.clone(), |s, v| s.time_format = v.into(), |l, v| {
+            tr(l, match v {
+                "12h" => "settings.time12",
+                "24h" => "settings.time24",
+                _ => "settings.timeAuto",
+            })
+            .into()
+        }),
+    );
+    b.row(K("settings.showSeconds"), Some("settings.showSecondsHint"), toggle!(show_seconds));
+    b.sec(En("Startup and notices"), None);
+    b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
+    b.row(K("settings.dnd"), Some("settings.dndHint"), toggle!(do_not_disturb));
+    b.row(K("settings.setupGuide"), Some("settings.setupGuideHint"), Ctl::Actions(&[(K("settings.replaySetup"), Cmd::Wizard)]));
+
+    // ------------------------------------------------ Shortcuts
+    b.tab = Tab::Keys;
+    b.sec(En("Windows key"), None);
+    // One lone Win press cannot do both.
+    b.row(
+        K("settings.winKeyMenu"),
+        Some("settings.winKeyMenuHint"),
+        Ctl::Toggle(|s| s.win_key_menu, |s, v| {
+            s.win_key_menu = v;
+            s.win_key_search &= !v;
+        }),
+    );
+    b.row(
+        K("settings.winKeySearch"),
+        Some("settings.winKeySearchHint"),
+        Ctl::Toggle(|s| s.win_key_search, |s, v| {
+            s.win_key_search = v;
+            s.win_key_menu &= !v;
+        }),
+    );
+    b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
+    b.sec(En("Alt + Tab and search"), None);
+    b.row(K("settings.altTab"), Some("settings.altTabHint"), toggle!(alt_tab));
+    b.row(K("settings.altTabHover"), None, toggle!(alt_tab_hover)).sub().when(|s| s.alt_tab);
+    b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
+    b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).when(|s| s.alt_tab || s.win_key_menu);
+    b.sec(En("Quick reference"), None);
+    b.row(En("Open the Airybar menu"), None, Ctl::Keys(&[Raw("Win")]));
+    b.row(En("Open search"), None, Ctl::Keys(&[Raw("Alt"), En("Space")]));
+    b.row(K("settings.restoreNow"), None, Ctl::Keys(&[Raw("Ctrl"), Raw("Alt"), Raw("Shift"), Raw("R")]));
+
+    // ------------------------------------------------ Performance
+    b.tab = Tab::Performance;
+    b.sec(En("Power and games"), None);
+    b.row(K("settings.gameMode"), None, toggle!(game_mode));
+    b.row(K("settings.ecoMode"), Some("settings.ecoModeHint"), toggle!(eco_mode));
     b.sec(K("settings.gpu"), Some("settings.gpuHint"));
     b.row(
         K("settings.gpuMode"),
@@ -1027,55 +1037,54 @@ fn build() -> Table {
         ),
     );
     b.row(K("settings.gpuActive"), None, Ctl::Info(|_| crate::diag::gpu_line(), None));
-    b.sec(K("settings.setupGuide"), Some("settings.setupGuideHint"));
-    b.row(Label::None, None, Ctl::Actions(&[(K("settings.replaySetup"), Cmd::Wizard)]));
-    b.sec(K("settings.notices"), None);
-    b.row(K("settings.dnd"), Some("settings.dndHint"), toggle!(do_not_disturb));
+
+    // ------------------------------------------------ Advanced
+    b.tab = Tab::Advanced;
     b.sec(K("settings.data"), None);
-    b.row(K("settings.pollMinutes"), None, Ctl::Text(number!("5", 1, 120, u32, providers.poll_minutes)));
+    b.row(K("settings.pollMinutes"), None, Ctl::Text(number!("5", 1, 120, u32, providers.poll_minutes), 72.0));
     b.row(K("settings.storage"), Some("settings.storageHint"), Ctl::Info(|_| data_dir(), Some((K("report.open"), Cmd::DataFolder))));
     // Portable JSON layout/config export & import using native COM file dialogs.
-    b.row(
-        Label::Bi("Sauvegarde portable", "Portable layout backup"),
-        None,
-        Ctl::Actions(&[
-            (Label::Bi("Exporter…", "Export layout…"), Cmd::ExportLayout),
-            (Label::Bi("Importer…", "Import layout…"), Cmd::ImportLayout),
-        ]),
-    );
+    b.row(En("Portable layout backup"), None, Ctl::Actions(&[(En("Export layout…"), Cmd::ExportLayout), (En("Import layout…"), Cmd::ImportLayout)]));
     // shortcut: the capture status is the core's English diagnostic line, as in the Tauri app.
     b.row(K("settings.glassCapture"), Some("settings.glassCaptureHint"), Ctl::Info(|_| graphics::status(), None));
-    b.sec(K("settings.safety"), None);
+    b.sec(En("Recovery"), None);
     b.row(K("settings.restoreNow"), Some("settings.restoreNowHint"), Ctl::Actions(&[(K("common.restore"), Cmd::Restore)]));
     b.row(K("settings.restoreQuit"), None, Ctl::Actions(&[(K("common.quit"), Cmd::Quit)]));
-    b.sec(Native(Text::Shortcuts), None);
-    b.row(K("settings.winKeyMenu"), None, Ctl::Info(|_| "Win".into(), None));
-    b.row(K("settings.searchHotkey"), None, Ctl::Info(|_| "Alt + Space".into(), None));
-    b.row(K("settings.restoreNow"), Some("settings.restoreNowHint"), Ctl::Info(|_| "Ctrl + Alt + Shift + R".into(), None));
 
     // ------------------------------------------------ About
     b.tab = Tab::About;
     b.sec(Raw("Airybar"), None);
     // The version this build is (updates are installed by hand: Airybar does not check for them).
-    b.row(Label::None, None, Ctl::Info(|_| format!("v{}", env!("CARGO_PKG_VERSION")), None));
+    b.custom(Native(Text::About), Custom::About).bare();
     // The upstream project's MIT notice (LICENSE).
-    b.row(Label::Bi("Licence", "License"), None, Ctl::Info(|_| "MIT · Based on Lucent Obsidian, Copyright (c) 2026 Ayoub-Yone".into(), None));
+    b.row(En("License"), None, Ctl::Info(|_| "MIT · Based on Lucent Obsidian, Copyright (c) 2026 Ayoub-Yone".into(), None));
     b.t
 }
 
-/// A row's title: its label, or its section's when the control takes the whole row.
+/// A row's title.
 fn row_title(lang: Lang, i: usize) -> String {
-    let tb = table();
-    match tb.rows[i].label {
-        Label::None => tb.secs[tb.rows[i].sec].title.text(lang),
-        l => l.text(lang),
+    table().rows[i].label.text(lang)
+}
+
+/// What a row also answers to: the names of the choices it shows as pictures or behind a click.
+fn row_words(lang: Lang, row: &Row) -> Vec<String> {
+    let Ctl::Custom(k) = row.ctl else { return Vec::new() };
+    match k {
+        Custom::Themes => THEMES.iter().map(|v| theme_name(lang, v)).chain(["settings.dayTheme", "settings.nightTheme"].map(|k| tr(lang, k).into())).collect(),
+        Custom::GlassStyle => style_labels(lang),
+        Custom::Tints => tint_names(lang),
+        Custom::Font => lucent_render::FONTS.map(String::from).to_vec(),
+        Custom::Recipes => RECIPES.iter().map(|r| r.name(lang)).collect(),
+        Custom::Modules => picker::CATALOG.iter().map(|d| picker::name(lang, d).into()).collect(),
+        _ => Vec::new(),
     }
 }
 
-/// Rows matching the sidebar search, best first: titles, hints and section names, in `lang` and English.
+/// Rows matching the sidebar search, best first: titles, hints, choices and section names, in `lang` and English.
 fn search(lang: Lang, q: &str) -> Vec<usize> {
     let tb = table();
-    let all: Vec<usize> = (0..tb.rows.len()).collect();
+    // Not a setting, or not always there.
+    let all: Vec<usize> = (0..tb.rows.len()).filter(|&i| !matches!(tb.rows[i].ctl, Ctl::Custom(Custom::Screens | Custom::Stage | Custom::Presets))).collect();
     let mut hits = lucent_core::search::filter(all, q, |&i| {
         let r = &tb.rows[i];
         let sec = tb.secs[r.sec].title;
@@ -1084,9 +1093,13 @@ fn search(lang: Lang, q: &str) -> Vec<usize> {
             v.push(tr(lang, h).into());
             v.push(tr(Lang::En, h).into());
         }
+        // « wifi » finds « Wi-Fi ».
+        v.extend(v[..2].iter().filter(|t| t.contains('-')).map(|t| t.replace('-', "")).collect::<Vec<_>>());
+        v.extend(row_words(lang, r));
+        v.extend(row_words(Lang::En, r));
         v
     });
-    // One entry per title and tab (the four « Enabled » switches stay apart: their sections differ).
+    // One entry per title and section (« Restore the taskbar now » is a button and a shortcut).
     let mut seen = std::collections::HashSet::new();
     hits.retain(|&i| seen.insert((row_title(lang, i), tb.rows[i].tab, tb.rows[i].sec)));
     hits.truncate(30);
@@ -1151,15 +1164,105 @@ enum Place {
     City { name: String, lat: f64, lon: f64 },
 }
 
-/// A row's size: inline (control at the reading end) or the control below its label.
+/// A row's height, whether its control is under its label, the control's size and the label's width.
 #[derive(Clone, Copy, Debug)]
 struct Geo {
     h: f32,
-    /// Two dials share a line: 1 = left half, 2 = right half (adds no height).
-    pair: u8,
     below: bool,
     ctl: (f32, f32),
     label_w: f32,
+}
+
+/// A section as laid out: `y`s from the top of the page's list.
+struct Block {
+    sec: usize,
+    top: f32,
+    title: Option<f32>,
+    desc: Vec<String>,
+    /// Row, its sizes, its rect.
+    rows: Vec<(usize, Geo, [f32; 4])>,
+}
+
+/// The hints break at this width, however wide the window.
+const HINT_W: f32 = 440.0;
+const DOT: f32 = 24.0;
+const SWATCH: [f32; 2] = [50.0, 28.0];
+/// A swatch with its name.
+const CELL_H: f32 = 62.0;
+const GLASS_CELL: f32 = 73.0;
+const STAGE_H: f32 = 150.0;
+
+/// The day's or the night's theme; one never picked is what turning the two on gives (`appearance::sync_day_night`).
+fn day_or_night(s: &Settings, night: bool) -> &str {
+    let day = if s.day_theme.is_empty() { s.theme.as_str() } else { &s.day_theme };
+    match (night, s.night_theme.is_empty()) {
+        (false, _) => day,
+        (true, false) => &s.night_theme,
+        (true, true) => if day == "obsidian" { "black" } else { "obsidian" },
+    }
+}
+
+/// `most` swatches on a line `w` wide, or half as many when a name does not fit under its own.
+fn cols(ui: &mut Ui, names: &[String], w: f32, most: usize) -> usize {
+    let room = (w + 6.0) / most as f32;
+    if names.iter().any(|n| ui.measure(n, 12.0, 600) > room) { most / 2 } else { most }
+}
+
+fn theme_names(lang: Lang, ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|v| theme_name(lang, v)).collect()
+}
+
+fn tint_names(lang: Lang) -> Vec<String> {
+    TINTS.iter().map(|v| dk(lang, &format!("tint.{v}"), v)).collect()
+}
+
+fn grid_h(n: usize, cols: usize) -> f32 {
+    n.div_ceil(cols) as f32 * (CELL_H + 8.0) - 8.0
+}
+
+fn grid_cell(r: [f32; 4], n: usize, cols: usize) -> [f32; 4] {
+    let w = (r[2] - 6.0 * (cols - 1) as f32) / cols as f32;
+    [r[0] + (n % cols) as f32 * (w + 6.0), r[1] + (n / cols) as f32 * (CELL_H + 8.0), w, CELL_H]
+}
+
+fn style_labels(lang: Lang) -> Vec<String> {
+    STYLE_IDS.iter().map(|v| dk(lang, &format!("style.{v}"), if *v == "aura" { "Aura" } else { v })).collect()
+}
+
+fn button_w(ui: &mut Ui, label: &str) -> f32 {
+    ui.measure(label, 13.0, 600).ceil() + 28.0
+}
+
+/// Buttons in a row at most `w` wide, on more lines when they do not fit: their rects from (0, 0), and the size.
+fn button_layout(ui: &mut Ui, labels: &[String], w: f32) -> (Vec<[f32; 4]>, (f32, f32)) {
+    let (mut x, mut y, mut right) = (0.0f32, 0.0f32, 0.0f32);
+    let mut out = Vec::with_capacity(labels.len());
+    for l in labels {
+        let bw = button_w(ui, l).min(w);
+        if x > 0.0 && x + bw > w {
+            (x, y) = (0.0, y + FIELD_H + 8.0);
+        }
+        out.push([x, y, bw, FIELD_H]);
+        right = right.max(x + bw);
+        x += bw + 8.0;
+    }
+    (out, (right, y + FIELD_H))
+}
+
+/// `Ui::scroll` for a list drawn whole, rows out of view included (the keyboard walks them all): the pointer reaches
+/// only what shows, never a row scrolled under the title.
+fn listing<T>(ui: &mut Ui, id: u64, area: [f32; 4], content: f32, f: impl FnOnce(&mut Ui, f32) -> T) -> T {
+    let away = !inside(area, ui.input.cursor) && ui.input.active.is_none();
+    ui.scroll(id, area, content, |ui, off| {
+        if !away {
+            return f(ui, off);
+        }
+        let i = &mut ui.input;
+        let was = (std::mem::replace(&mut i.cursor, (-1.0e4, -1.0e4)), i.press.take(), i.release.take());
+        let out = f(ui, off);
+        (ui.input.cursor, ui.input.press, ui.input.release) = was;
+        out
+    })
 }
 
 struct State {
@@ -1188,7 +1291,18 @@ struct State {
     presets: crate::presets::Presets,
     preset_error: bool,
     remove_preset: Option<String>,
+    /// The starter recipe asked about, over the window.
     confirm: Option<usize>,
+    /// The open list of fonts: its button's rect.
+    menu: Option<[f32; 4]>,
+    /// The keyboard focus from before the menu or the question.
+    back: Option<usize>,
+    /// Which of the two themes Appearance edits: the night's? None before the first frame.
+    night: Option<bool>,
+    old_open: bool,
+    /// The section tab clicked last, and where that scrolled to.
+    section: Option<(usize, f32)>,
+    k: Skin,
     hwnd: isize,
     /// Wrapped lines by text and width (hints, descriptions): measured once.
     wraps: HashMap<(String, u32), Vec<String>>,
@@ -1218,36 +1332,10 @@ impl SettingsPanel {
         // Text fields take the keyboard: Settings may be activated while it is open.
         crate::overlay::set_focusable(panel.hwnd, true);
         let hwnd = panel.hwnd.0 as isize;
-        let st = State {
-            screens: 1,
-            target: 0,
-            tab,
-            shown_tab: None,
-            query: String::new(),
-            focus: None,
-            edit: String::new(),
-            caret: Caret::default(),
-            zone: None,
-            refocused: false,
-            grip: [0.0; 4],
-            hot: Vec::new(),
-            jump: None,
-            flash: None,
-            place: String::new(),
-            place_due: None,
-            modules: String::new(),
-            presets: Default::default(),
-            preset_name: String::new(),
-            preset_error: false,
-            remove_preset: None,
-            confirm: None,
-            hwnd,
-            wraps: HashMap::new(),
-        };
+        let st = State::new(tab, hwnd);
         Ok(SettingsPanel { panel, st, wake: None, access })
     }
 
-    /// Opened again (another « Settings »): to the front, on that tab.
     pub fn set_presets(&mut self, result: Result<crate::presets::Presets, String>) {
         self.st.preset_error = result.is_err();
         if let Ok(presets) = result {
@@ -1271,6 +1359,7 @@ impl SettingsPanel {
         self.st.tab == Tab::Widgets
     }
 
+    /// Opened again (another « Settings »): to the front, on that tab.
     pub fn show_tab(&mut self, tab: Option<Tab>) {
         if let Some(t) = tab {
             self.st.tab = t;
@@ -1291,14 +1380,21 @@ impl SettingsPanel {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
+        // Windows went light or dark: this window may follow it.
+        if matches!(event, WindowEvent::ThemeChanged(_)) {
+            return self.panel.redraw();
+        }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
-            // The title and an 8 px rim along every edge of the card move the window.
+            // The name and an 8 px rim along every edge of the card move the window.
             let (c, (w, h)) = (self.panel.input.cursor, self.panel.card);
             let rim = !inside([crate::dock::PAD + 8.0, crate::dock::PAD + 8.0, w - 16.0, h - 16.0], c);
-            // Every empty spot moves it too (titles, gaps between cards, the sidebar below the tabs).
+            // Every empty spot moves it too (the title, the gaps, the sidebar below the pages).
             let empty = !self.st.hot.iter().any(|&r| inside(r, c));
             if rim || empty || inside(self.st.grip, c) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }
@@ -1320,6 +1416,10 @@ impl SettingsPanel {
             }
         }
         for k in std::mem::take(&mut self.panel.input.keys) {
+            if self.st.modal() && k == KeyIn::Escape {
+                self.st.close_modal(&mut self.panel.input);
+                continue;
+            }
             // No field typing: Tab / Shift+Tab walk the controls, Space / Enter press, Left / Right move a slider.
             if self.st.focus.is_none() {
                 let inp = &mut self.panel.input;
@@ -1337,19 +1437,30 @@ impl SettingsPanel {
             }
             self.st.key(k, &mut s, &mut p, lang);
         }
-        // The canvas stays dark whatever the dock theme is (SettingsModal's obsidian tokens), with the user's accent.
-        let dark = theme::theme("obsidian", &s.accent);
-        let look = Style { settings: style.settings, theme: &dark, size: style.size, lang };
+        // Its own look, whatever the bar's theme is, with the user's accent.
+        self.st.k = skin::skin(look_dark(&s), &s.accent);
+        let theme = self.st.k.theme();
+        let look = Style { settings: style.settings, theme: &theme, size: style.size, lang };
         let st = &mut self.st;
         let mut frame = self.panel.draw(&look, data, |ui, r| st.paint(ui, r, &mut s, data, &mut p, lang));
         frame.acts.append(&mut p.acts);
         let title = lucent_core::i18n::ui_dyn(lang, "settings.title").unwrap_or("Airybar");
         self.access.update(title, &frame.a11y, self.panel.scale, self.panel.input.kb_focus);
-        if frame.moving || p.changed {
+        // A click's effect may show above it (the page picked in the sidebar): one more frame.
+        if frame.moving || p.changed || frame.wake.is_some_and(|w| w <= 0.0) {
             self.panel.redraw();
         }
         self.wake = [self.st.place_due, self.st.flash.map(|(_, at)| at + FLASH)].into_iter().flatten().min();
         Out { frame, changed: p.changed.then_some(s), close: p.close, cmds: p.cmds }
+    }
+}
+
+/// Whether the window is dark now: as picked, else like Windows' apps.
+fn look_dark(s: &Settings) -> bool {
+    match s.settings_look.as_str() {
+        "light" => false,
+        "dark" => true,
+        _ => lucent_core::win32::color_mode::dark().unwrap_or(false),
     }
 }
 
@@ -1380,10 +1491,6 @@ fn pill_w(ui: &mut Ui, label: &str, dot: bool) -> f32 {
     ui.measure(label, 12.0, 500) + 24.0 + if dot { 16.0 } else { 0.0 }
 }
 
-fn pills_h(lines: usize) -> f32 {
-    lines as f32 * PILL_H + lines.saturating_sub(1) as f32 * 6.0
-}
-
 /// The 2.x look's white veils and hairlines at alpha `a`: dark on a light theme, where white would not show.
 fn veil(t: &theme::Theme, a: f32) -> Rgba {
     let ink = if t.text[0] > 0.5 { 1.0 } else { 0.0 };
@@ -1395,12 +1502,8 @@ fn sink(t: &theme::Theme, a: f32) -> Rgba {
     [0.0, 0.0, 0.0, if t.text[0] > 0.5 { a } else { a / 3.0 }]
 }
 
-/// Pills `(label, swatch, on)` in `area`, wrapped onto lines; `end`: a single line packed toward the reading end.
-/// The one clicked.
-fn pills(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgba>, bool)], end: bool) -> Option<usize> {
-    pills_in(ui, area, items, end, false)
-}
-
+/// Pills `(label, swatch, on)` in `area`, wrapped onto lines; `end`: a single line packed toward the reading end. The
+/// one clicked. For the bar's own cards: the Settings window has its own (`skin`).
 /// `seg`: a choice of one on a single line is a 2.x segmented control (one dark track, the pick lit with a hairline).
 pub(crate) fn pills_in(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgba>, bool)], end: bool, seg: bool) -> Option<usize> {
     let t = ui.t().clone();
@@ -1447,6 +1550,41 @@ pub(crate) fn pills_in(ui: &mut Ui, area: [f32; 4], items: &[(String, Option<Rgb
 }
 
 impl State {
+    fn new(tab: Tab, hwnd: isize) -> State {
+        State {
+            screens: 1,
+            target: 0,
+            tab,
+            shown_tab: None,
+            query: String::new(),
+            focus: None,
+            edit: String::new(),
+            caret: Caret::default(),
+            zone: None,
+            refocused: false,
+            grip: [0.0; 4],
+            hot: Vec::new(),
+            jump: None,
+            flash: None,
+            place: String::new(),
+            place_due: None,
+            modules: String::new(),
+            presets: Default::default(),
+            preset_name: String::new(),
+            preset_error: false,
+            remove_preset: None,
+            confirm: None,
+            menu: None,
+            back: None,
+            night: None,
+            old_open: false,
+            section: None,
+            k: skin::skin(false, ""),
+            hwnd,
+            wraps: HashMap::new(),
+        }
+    }
+
     fn wrap_text(&mut self, ui: &mut Ui, text: &str, size: f32, w: f32) -> Vec<String> {
         let key = (format!("{size}|{text}"), w.to_bits());
         if let Some(l) = self.wraps.get(&key) {
@@ -1460,20 +1598,27 @@ impl State {
         out
     }
 
-    fn go(&mut self, i: usize) {
-        self.tab = table().rows[i].tab;
+    /// To the setting a search found.
+    fn go(&mut self, i: usize, lang: Lang) {
+        let row = &table().rows[i];
+        self.tab = row.tab;
         self.jump = Some(i);
+        // A module found by its name: the list comes filtered to it.
+        if matches!(row.ctl, Ctl::Custom(Custom::Modules)) {
+            let q = self.query.trim();
+            let named = picker::search(q, None, lang, &[]).len();
+            self.modules = if (1..picker::CATALOG.len() / 2).contains(&named) { q.into() } else { String::new() };
+        }
         self.query.clear();
         self.focus = None;
-        self.confirm = None;
     }
 
     /// The edit of row `i` into the settings.
     fn commit(&mut self, i: usize, sub: u8, s: &mut Settings, p: &mut Pending) {
         let v = std::mem::take(&mut self.edit);
         let f = match table().rows[i].ctl {
-            Ctl::Text(f) => f,
-            Ctl::Pair(a, b) => {
+            Ctl::Text(f, _) => f,
+            Ctl::Pair(a, b, _) => {
                 if sub == 0 {
                     a
                 } else {
@@ -1502,7 +1647,6 @@ impl State {
         self.preset_error = name.is_empty() || name.chars().count() > 64 || self.presets.contains_key(name);
         if !self.preset_error {
             self.focus = None;
-            self.confirm = None;
             p.cmds.push(Do::Preset(name.into(), Some(Box::new(s.clone()))));
         }
     }
@@ -1537,7 +1681,7 @@ impl State {
                     match f {
                         Focus::Search => {
                             if let Some(&i) = search(lang, &self.query).first() {
-                                self.go(i);
+                                self.go(i, lang);
                             }
                         }
                         Focus::Preset => self.save_preset(s, p),
@@ -1576,8 +1720,23 @@ impl State {
         self.refocused = false;
         self.hot.clear();
         let c = Ctx { lang, data };
+        if self.night.is_none() {
+            // Opened on the theme that shows now.
+            self.night = Some(appearance::night_now(s).unwrap_or(false));
+            self.old_open = self.theme_now(s).starts_with("old-");
+        }
+        let two = s.auto_theme.clone();
+        self.k.window(ui, r, RADIUS);
+        // Under an open menu or question nothing answers.
+        ui.enabled = !self.modal();
         self.sidebar(ui, r, s, p, lang);
         self.pane(ui, r, s, &c, p);
+        if !std::mem::replace(&mut ui.enabled, true) {
+            self.over(ui, r, s, p, lang);
+        }
+        if s.auto_theme != two {
+            self.night = Some(appearance::night_now(s).unwrap_or(false));
+        }
         // A press outside the focused control commits its edit and leaves it.
         if let Some((x, y, _)) = ui.input.press {
             if !self.refocused && self.focus.is_some() && !self.zone.is_some_and(|z| inside(z, (x, y))) {
@@ -1590,101 +1749,123 @@ impl State {
         }
     }
 
+    /// The settings under the search field's words, or the pages.
     fn sidebar(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) {
-        let t = ui.t().clone();
-        // Matte see-through column: the window's frosted glass shows, only a faint veil on it; the pane beside it
-        // carries the solid surface (System Settings: tinted sidebar, opaque content).
-        // 2.x look: one solid window, the sidebar a floating card inset by 8 (radius concentric: 26 - 8).
-        ui.quad(Quad::new(r[0], r[1], r[2], r[3], [t.card[0], t.card[1], t.card[2], t.card[3].max(0.82)]).radius(RADIUS));
-        let sb = [ui.at(r, 8.0, SIDE - 16.0), r[1] + 8.0, SIDE - 16.0, r[3] - 16.0];
-        ui.quad(Quad::new(sb[0], sb[1], sb[2], sb[3], sink(&t, 0.16)).radius(RADIUS - 8.0).border(1.0, veil(&t, 0.08)));
-        let pad = 14.0;
-        let iw = sb[2] - 2.0 * pad;
-        let title = "Airybar";
-        let ty = sb[1] + 28.0;
-        let tw = ui.measure(title, 16.0, 700).min(iw);
-        let tx = ui.at(sb, pad, tw);
-        ui.label(title, 16.0, 700, tx, tw, ty, Align::Start, t.text);
-        self.grip = [tx - 6.0, ty - 16.0, tw + 12.0, 32.0];
-        // The version chip beside the name (2.x header).
+        let k = self.k;
+        let (x, w) = (r[0] + 12.0, SIDE - 22.0);
+        let cy = r[1] + 32.0;
+        skin::mark(ui, [x + 6.0, cy - 16.0, 32.0, 32.0]);
         let v = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let vw = ui.measure(&v, 10.5, 600) + 12.0;
-        let vx = ui.at(sb, pad + tw + 8.0, vw);
-        ui.quad(Quad::new(vx, ty - 9.0, vw, 18.0, veil(&t, 0.06)).radius(9.0).border(1.0, veil(&t, 0.1)));
-        ui.label_ltr(&v, 10.5, 600, vx, vw, ty, Align::Center, t.muted);
-        let f = [ui.at(sb, pad, iw), ty + 24.0, iw, FIELD_H];
+        let vw = ui.measure(&v, 11.5, 400);
+        ui.label("Airybar", 17.0, 650, x + 47.0, w - 53.0 - vw, cy, Align::Start, k.ink);
+        ui.label(&v, 11.5, 400, x + w - 6.0 - vw, vw + 1.0, cy, Align::Start, k.muted);
+        self.grip = [x, r[1], w, 58.0];
+        let f = [x, r[1] + 61.0, w, FIELD_H];
         let focused = self.focus == Some(Focus::Search);
-        ui.text_field(f, &self.query, tr(lang, "settings.search"), focused.then_some(&mut self.caret), 12.5);
+        let face = Quad::new(f[0], f[1], f[2], f[3], if focused { k.sheet } else { k.well }).radius(10.0);
+        ui.quad(if focused { face.border(1.0, k.link) } else { face });
+        skin::icon(ui, "search", x + 18.0, f[1] + FIELD_H / 2.0, 16.0, k.icon);
+        ui.edit_line([x + 33.0, f[1], w - 43.0, FIELD_H], &self.query, tr(lang, "settings.search"), focused.then_some(&mut self.caret), 13.0);
         self.hot.push(f);
         if focused {
             self.zone = Some(f);
         }
+        ui.name(tr(lang, "settings.search"));
+        ui.field();
         if ui.clicked(f) {
             self.focus_on(Focus::Search, String::new(), s, p);
         }
+        let foot = self.look_switch(ui, r, s, p, lang);
         let top = f[1] + FIELD_H + 12.0;
-        let bottom = sb[1] + sb[3] - 8.0;
-        let area = [sb[0] + 6.0, top, sb[2] - 12.0, bottom - top];
+        let area = [x - 2.0, top, w + 6.0, foot - 8.0 - top];
+        let row = |y: f32, h: f32| [x, y, w, h];
         if !self.query.trim().is_empty() {
+            const HIT: f32 = 48.0;
             let hits = search(lang, &self.query);
             if hits.is_empty() {
-                ui.label(tr(lang, "settings.noMatch"), 12.0, 400, area[0], area[2], top + 16.0, Align::Center, t.muted);
+                ui.label(bi(lang, "", "No matching settings"), 13.0, 400, x, w, top + 24.0, Align::Center, k.muted);
             }
             let mut go = None;
-            self.hot.push(area);
-            ui.scroll(RESULTS, area, hits.len() as f32 * 44.0, |ui, off| {
+            self.hot.push([area[0], top, area[2], area[3].min(hits.len() as f32 * HIT)]);
+            listing(ui, RESULTS, area, hits.len() as f32 * HIT, |ui, off| {
                 for (n, &i) in hits.iter().enumerate() {
-                    let y = area[1] + n as f32 * 44.0 - off;
-                    let row = [area[0], y, area[2], 42.0];
-                    if ui.row(row) {
+                    let b = row(top + n as f32 * HIT - off, HIT - 2.0);
+                    k.nav_row(ui, b, false);
+                    ui.label(tab_label(lang, table().rows[i].tab), 11.5, 400, x + 11.0, w - 22.0, b[1] + 32.0, Align::Start, k.muted);
+                    ui.label(&row_title(lang, i), 13.0, 500, x + 11.0, w - 22.0, b[1] + 15.0, Align::Start, k.ink);
+                    if ui.clicked(b) {
                         go = Some(i);
                     }
-                    let w = area[2] - 20.0;
-                    let x = ui.at(row, 10.0, w);
-                    ui.label(&row_title(lang, i), 12.5, 500, x, w, y + 15.0, Align::Start, t.text);
-                    ui.label(tab_label(lang, table().rows[i].tab), 10.5, 400, x, w, y + 30.0, Align::Start, t.faint);
                 }
             });
             if let Some(i) = go {
-                self.go(i);
+                self.go(i, lang);
             }
-        } else {
-            let mut pick = None;
-            ui.clipped(area, |ui| {
-                let mut y = top;
-                for (group, items) in NAV {
-                    ui.label(&tr(lang, group).to_uppercase(), 10.0, 600, ui.at(sb, pad, iw), iw, y + 8.0, Align::Start, t.faint);
-                    y += 20.0;
-                    for &tab in items.iter() {
-                        let row = [area[0], y, area[2], 32.0];
-                        self.hot.push(row);
-                        let on = tab == self.tab;
-                        // 2.x: the current tab is a lit glass row with a hairline, never an accent fill.
-                        if on {
-                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.09)).radius(10.0).border(1.0, veil(&t, 0.12)));
-                        } else if ui.hovered(row) {
-                            ui.quad(Quad::new(row[0], row[1], row[2], row[3], veil(&t, 0.05)).radius(10.0));
-                        }
-                        // Icon tile: 22 px, its corners rounded in the picture (≈ radius 6: row 8 - padding 5, concentric).
-                        let tile = [ui.at(row, 6.0, 22.0), y + 5.0, 22.0, 22.0];
-                        if !ui.loaded_icon(nav_key(tab), tile) {
-                            ui.quad(Quad::new(tile[0], tile[1], tile[2], tile[3], nav_tint(tab)).radius(6.0));
-                        }
-                        let lw = row[2] - 44.0;
-                        ui.label(tab_label(lang, tab), 12.5, if on { 600 } else { 500 }, ui.at(row, 36.0, lw), lw, y + 16.0, Align::Start, t.text);
-                        if ui.clicked(row) {
-                            pick = Some(tab);
-                        }
-                        y += 34.0;
-                    }
-                    y += 6.0;
+            return;
+        }
+        const ROW: f32 = 38.0;
+        const RULE: f32 = 15.0;
+        let content = NAV.iter().map(|g| g.len() as f32 * ROW).sum::<f32>() + RULE * (NAV.len() - 1) as f32;
+        self.hot.push([area[0], top, area[2], area[3].min(content)]);
+        let mut pick = None;
+        listing(ui, NAV_LIST, area, content, |ui, off| {
+            let mut y = top - off;
+            for (g, tabs) in NAV.iter().enumerate() {
+                if g > 0 {
+                    ui.quad(Quad::new(x + 11.0, y + 6.0, w - 22.0, 1.0, k.edge(0.12)));
+                    y += RULE;
                 }
-            });
-            if let Some(tab) = pick {
-                self.tab = tab;
-                self.confirm = None;
+                for &tab in tabs.iter() {
+                    let b = row(y, ROW - 2.0);
+                    let on = tab == self.tab;
+                    k.nav_row(ui, b, on);
+                    let cy = y + (ROW - 2.0) / 2.0;
+                    skin::icon(ui, tab.icon(), x + 20.0, cy, 18.0, if on { k.link } else { k.icon });
+                    ui.label(tab_label(lang, tab), 13.0, if on { 600 } else { 500 }, x + 40.0, w - 48.0, cy, Align::Start, k.ink);
+                    ui.choice(on);
+                    if ui.clicked(b) {
+                        pick = Some(tab);
+                    }
+                    y += ROW;
+                }
+            }
+        });
+        if let Some(tab) = pick {
+            self.tab = tab;
+        }
+    }
+
+    /// Light, dark or Windows' own mode for this window, at the foot of the sidebar. Where it starts.
+    fn look_switch(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) -> f32 {
+        let k = self.k;
+        const B: f32 = 32.0;
+        let looks = [("light", "sun", bi(lang, "", "Light")), ("dark", "moon", bi(lang, "", "Dark")), ("auto", "monitor", bi(lang, "", "Follow Windows"))];
+        let (w, h) = (3.0 * B + 10.0, skin::SEG_H + 6.0);
+        let (x, y) = (r[0] + SIDE - 14.0 - w, r[1] + r[3] - 12.0 - h);
+        ui.quad(Quad::new(x, y, w, h, k.well).radius(11.0));
+        self.hot.push([x, y, w, h]);
+        let mut said = bi(lang, "", "Window");
+        for (i, (id, icon, name)) in looks.into_iter().enumerate() {
+            let b = [x + 3.0 + i as f32 * (B + 2.0), y + 3.0, B, skin::SEG_H];
+            let on = s.settings_look == id;
+            if on {
+                k.thumb(ui, b);
+            }
+            let hover = ui.hovered(b);
+            if hover {
+                // Three bare icons: the one under the pointer says what it is.
+                said = if id == "auto" { bi(lang, "", "System") } else { name };
+            }
+            skin::icon(ui, icon, b[0] + B / 2.0, b[1] + skin::SEG_H / 2.0, 16.0, if on || hover { k.ink } else { k.muted });
+            ui.name(name);
+            ui.choice(on);
+            if ui.clicked(b) && !on {
+                s.settings_look = id.into();
+                p.changed = true;
             }
         }
+        ui.label(said, 12.5, 400, r[0] + 20.0, x - r[0] - 26.0, y + h / 2.0, Align::Start, k.muted);
+        y
     }
 
     fn sec_desc(&self, sec: &Sec, s: &Settings, lang: Lang) -> Option<String> {
@@ -1698,12 +1879,16 @@ impl State {
         })
     }
 
+    /// The line under a setting's label; true when it is about how things are now.
     fn hint(&self, row: &Row, lang: Lang) -> Option<(String, bool)> {
+        if row.bare {
+            return None;
+        }
         if matches!(row.label, Label::Key("settings.searchHotkey")) && lucent_core::win32::sentinel::search_hotkey_status() == "taken" {
             return Some((tr(lang, "settings.searchHotkeyTaken").to_string(), true));
         }
         if matches!(row.label, Label::Key("sysmenu.bulge" | "settings.iconMagnify")) && crate::motion::reduced() {
-            return Some((lucent_core::i18n::bi(lang, "En pause : les effets d'animation de Windows sont désactivés", "Paused: Windows' animation effects are off").to_string(), true));
+            return Some((bi(lang, "", "Paused: Windows' animation effects are off").to_string(), true));
         }
         if matches!(row.label, Label::TrayFlyout(0)) {
             return Some((tray_flyout_text(lang, 2).to_string(), false));
@@ -1740,312 +1925,477 @@ impl State {
         p.acts.push(Act::Geocode("weather", q, lang.code()));
     }
 
-    /// The control's own size when it sits beside its label.
-    fn natural(&mut self, ui: &mut Ui, row: &Row, s: &Settings, c: &Ctx) -> (f32, f32) {
-        let lang = c.lang;
+    /// The theme these pages edit: of day or night once each has its own, else the bar's. One screen's own bar has one
+    /// theme.
+    fn theme_now<'a>(&self, s: &'a Settings) -> &'a str {
+        self.slot(s).map_or(&s.theme, |night| day_or_night(s, night))
+    }
+
+    /// Whether the night's theme is the one being edited (None: day and night have the same).
+    fn slot(&self, s: &Settings) -> Option<bool> {
+        (s.auto_theme != "off" && self.target == 0).then_some(self.night.unwrap_or(false))
+    }
+
+    fn set_theme(&self, s: &mut Settings, v: &str) {
+        match self.slot(s) {
+            Some(true) => s.night_theme = v.into(),
+            Some(false) => s.day_theme = v.into(),
+            None => s.theme = v.into(),
+        }
+    }
+
+    fn style_now(&self, s: &Settings) -> Option<&'static str> {
+        style_of(&Settings { theme: self.theme_now(s).into(), ..s.clone() })
+    }
+
+    fn set_style(&self, s: &mut Settings, id: &str) {
+        let shown = s.theme.clone();
+        apply_style(s, id);
+        let theme = std::mem::replace(&mut s.theme, shown);
+        self.set_theme(s, &theme);
+    }
+
+    /// The control's own size, in at most `w`.
+    fn natural(&mut self, ui: &mut Ui, row: &Row, w: f32, s: &Settings, c: &Ctx) -> (f32, f32) {
+        let (lang, k) = (c.lang, self.k);
         match row.ctl {
-            Ctl::Toggle(..) => (46.0, 26.0),
-            // The accent hue keeps its rainbow track beside its label; every other slider takes its own line.
-            Ctl::Slider { get, .. } if get as usize == (accent_hue as GetF) as usize => (250.0, 20.0),
-            Ctl::Slider { .. } => (f32::MAX, 20.0),
-            Ctl::Text(_) => (260.0, FIELD_H),
-            Ctl::Pair(..) => (308.0, FIELD_H),
-            Ctl::Seg { values, name, dot, .. } => {
-                let w: f32 = values.iter().map(|v| pill_w(ui, &name(lang, v), dot.is_some())).sum();
-                (w + 6.0 * values.len().saturating_sub(1) as f32, PILL_H)
+            Ctl::Toggle(..) => (skin::SWITCH[0], skin::SWITCH[1]),
+            Ctl::Slider { .. } => (SLIDER_W, 24.0),
+            Ctl::Text(_, tw) => (tw, FIELD_H),
+            Ctl::Pair(_, _, [a, b]) => (a + 8.0 + b, FIELD_H),
+            Ctl::Seg { values, name, .. } => {
+                let labels: Vec<String> = values.iter().map(|v| name(lang, v)).collect();
+                k.seg_layout(ui, &labels, w, false).1
+            }
+            Ctl::Dots { values, .. } => {
+                let auto = if values.contains(&"") { self.auto_w(ui, lang) - DOT } else { 0.0 };
+                (values.len() as f32 * (DOT + 9.0) - 9.0 + auto, DOT)
             }
             Ctl::Actions(list) => {
-                let w: f32 = list.iter().map(|(l, _)| pill_w(ui, &l.text(lang), false)).sum();
-                (w + 6.0 * list.len().saturating_sub(1) as f32, PILL_H)
+                let labels: Vec<String> = list.iter().map(|(l, _)| l.text(lang)).collect();
+                button_layout(ui, &labels, w).1
             }
             Ctl::Info(f, btn) => {
-                let tw = ui.measure(&f(c), 12.0, 400).min(320.0);
-                let bw = btn.map_or(0.0, |(l, _)| pill_w(ui, &l.text(lang), false) + 8.0);
-                (tw + bw, PILL_H)
+                let bw = btn.map_or(0.0, |(l, _)| button_w(ui, &l.text(lang)) + 10.0);
+                let tw = ui.measure(&f(c), 13.0, 400).ceil() + 1.0;
+                ((tw + bw).min(w), if btn.is_some() { FIELD_H } else { 20.0 })
             }
-            Ctl::Custom(k) => (f32::MAX, self.custom_h(k, s, c)),
+            Ctl::Keys(keys) => (keys.iter().map(|l| ui.measure(&l.text(lang), 13.0, 500).ceil() + 18.0 + 8.0).sum::<f32>() - 8.0, 26.0),
+            Ctl::Custom(custom) => self.custom_size(ui, custom, w, s, c),
         }
     }
 
-    /// The control's height across the whole row.
-    fn below_h(&mut self, ui: &mut Ui, row: &Row, w: f32, s: &Settings, c: &Ctx) -> f32 {
+    /// The « Auto » pill of a row of colours.
+    fn auto_w(&self, ui: &mut Ui, lang: Lang) -> f32 {
+        ui.measure(tr(lang, "settings.timeAuto"), 12.0, 500).ceil() + 20.0
+    }
+
+    fn custom_size(&mut self, ui: &mut Ui, custom: Custom, w: f32, s: &Settings, c: &Ctx) -> (f32, f32) {
         let lang = c.lang;
-        match row.ctl {
-            Ctl::Seg { values, name, dot, .. } => {
-                let widths: Vec<f32> = values.iter().map(|v| pill_w(ui, &name(lang, v), dot.is_some())).collect();
-                pills_h(wrap(&widths, w).1)
-            }
-            Ctl::Actions(list) => {
-                let widths: Vec<f32> = list.iter().map(|(l, _)| pill_w(ui, &l.text(lang), false)).collect();
-                pills_h(wrap(&widths, w).1)
-            }
-            Ctl::Custom(k) => self.custom_h(k, s, c),
-            _ => self.natural(ui, row, s, c).1,
-        }
-    }
-
-    fn custom_h(&self, k: Custom, s: &Settings, c: &Ctx) -> f32 {
-        match k {
-            Custom::Modules => {
-                let n = picker::search(&self.modules, None, c.lang, &[]).len();
-                FIELD_H + 10.0 + n.div_ceil(2) as f32 * 42.0
-            }
-            Custom::Recipes => FIELD_H + 12.0 + self.presets.len() as f32 * 38.0 + if self.preset_error { 24.0 } else { 0.0 } + RECIPES.len() as f32 * 62.0 + if self.confirm.is_some() { 74.0 } else { 0.0 },
-            Custom::Screens => if s.bars_per_screen && self.screens > 1 { PILL_H } else { 0.0 },
-            Custom::TraySize => 28.0,
-            Custom::Weather => {
-                let mut h = 22.0 + FIELD_H;
-                if self.focus == Some(Focus::Place(k)) {
-                    let (found, error) = self.place_results(c);
-                    h += found.len().min(5) as f32 * 34.0 + if found.is_empty() { 0.0 } else { 4.0 } + if error { 22.0 } else { 0.0 };
+        match custom {
+            Custom::Screens => {
+                if !s.bars_per_screen || self.screens < 2 {
+                    return (0.0, 0.0);
                 }
-                h
+                let labels = self.screen_labels(lang);
+                self.k.seg_layout(ui, &labels, w, false).1
             }
+            Custom::Stage => (w, STAGE_H + 12.0),
+            Custom::Themes => (w, GLASS_CELL + 8.0 + grid_h(THEMES.len() - GLASSES, cols(ui, &theme_names(lang, &THEMES[GLASSES..]), w, 10))),
+            Custom::OldThemes => (w, 30.0 + if self.old_open { grid_h(OLD_THEMES.len(), cols(ui, &theme_names(lang, &OLD_THEMES), w, 10)) + 4.0 } else { 0.0 }),
+            Custom::GlassStyle => {
+                let labels = style_labels(lang);
+                (w, self.k.seg_layout(ui, &labels, w, true).1.1)
+            }
+            Custom::Tints => (w, grid_h(TINTS.len(), cols(ui, &tint_names(lang), w, 8))),
+            Custom::Font => (178.0, FIELD_H),
+            Custom::TraySize => (28.0 + 8.0 + SLIDER_W + 8.0 + 28.0, 28.0),
+            Custom::SaveRecipe => (200.0 + 8.0 + button_w(ui, bi(lang, "", "Save")), FIELD_H + if self.preset_error { 22.0 } else { 0.0 }),
+            Custom::Presets => (w, self.presets.len() as f32 * 42.0),
+            Custom::Recipes => (w, self.recipe_h(ui, w, lang).0),
+            Custom::Modules => {
+                let groups = self.module_groups(lang);
+                let h: f32 = groups.iter().map(|(_, m)| 34.0 + m.len().div_ceil(2) as f32 * 40.0).sum();
+                (w, FIELD_H + if groups.is_empty() { 40.0 } else { h })
+            }
+            Custom::Weather => {
+                let mut h = FIELD_H;
+                if self.focus == Some(Focus::Place(custom)) {
+                    let (found, error) = self.place_results(c);
+                    h += found.len().min(5) as f32 * 34.0 + if found.is_empty() { 0.0 } else { 6.0 } + if error { 24.0 } else { 0.0 };
+                }
+                (300.0, h)
+            }
+            Custom::About => (w, 132.0),
         }
     }
 
-    fn geo(&mut self, ui: &mut Ui, row: &Row, cw: f32, s: &Settings, c: &Ctx) -> Geo {
-        let inner = cw - 2.0 * INSET;
-        let labelled = !matches!(row.label, Label::None);
-        let natural = self.natural(ui, row, s, c);
-        let below = !labelled || natural.0 > inner * 0.58;
-        let label_w = if below { inner } else { inner - natural.0 - 18.0 };
-        let hint_lines = match self.hint(row, c.lang) {
-            Some((h, _)) => self.wrap_text(ui, &h, 11.5, label_w).len(),
+    fn screen_labels(&self, lang: Lang) -> Vec<String> {
+        std::iter::once(screens_text(lang, 2).to_string()).chain((1..=self.screens).map(|n| format!("{} {n}", screens_text(lang, 3)))).collect()
+    }
+
+    /// The modules the filter lets through, by category.
+    fn module_groups(&self, lang: Lang) -> Vec<(&'static str, Vec<&'static picker::Def>)> {
+        let found = picker::search(&self.modules, None, lang, &[]);
+        picker::CATEGORIES
+            .iter()
+            .map(|c| (picker::category(lang, c), found.iter().filter(|d| d.category == *c).copied().collect::<Vec<_>>()))
+            .filter(|(_, m)| !m.is_empty())
+            .collect()
+    }
+
+    /// The height of the recipe cards in `w`, and the lines their descriptions take.
+    fn recipe_h(&mut self, ui: &mut Ui, w: f32, lang: Lang) -> (f32, usize) {
+        let tw = (w - 24.0) / 3.0 - 26.0;
+        let lines = RECIPES.iter().map(|r| self.wrap_text(ui, &r.desc(lang), 12.0, tw).len()).max().unwrap_or(1);
+        (148.0 + lines as f32 * 18.0, lines)
+    }
+
+    /// Where the parts of a row go in the `w` it has.
+    fn geo(&mut self, ui: &mut Ui, row: &Row, w: f32, s: &Settings, c: &Ctx) -> Geo {
+        if row.bare {
+            let ctl = self.natural(ui, row, w, s, c);
+            // Nothing to show (no recipe of one's own yet): no room for it.
+            return Geo { h: if ctl.1 > 0.0 { ctl.1 + 12.0 } else { 0.0 }, below: true, ctl, label_w: w };
+        }
+        let w = if row.sub { w - SUB } else { w };
+        let mut ctl = self.natural(ui, row, w, s, c);
+        if ctl.1 <= 0.0 {
+            return Geo { h: 0.0, below: false, ctl, label_w: w };
+        }
+        let below = row.full || ctl.0 > w - if row.half { 70.0 } else { 170.0 };
+        let label_w = if below { w } else { w - ctl.0 - 24.0 };
+        let hint = match self.hint(row, c.lang) {
+            Some((h, _)) => self.wrap_text(ui, &h, 12.0, label_w.min(HINT_W)).len(),
             None => 0,
         };
-        let text_h = if labelled { 18.0 + hint_lines as f32 * 15.0 } else { 0.0 };
+        let text = 20.0 + hint as f32 * 18.0;
         if below {
-            let ch = self.below_h(ui, row, inner, s, c);
-            // An unlabelled control with nothing to show (one screen: no per-screen picker) takes no room.
-            if !labelled && ch <= 0.0 {
-                return Geo { h: 0.0, pair: 0, below, ctl: (inner, 0.0), label_w };
+            // Under its label a slider has the whole line.
+            if matches!(row.ctl, Ctl::Slider { .. }) || matches!(row.ctl, Ctl::Custom(Custom::TraySize)) {
+                ctl.0 = ctl.0.max(w.min(460.0));
             }
-            let h = 14.0 + if labelled { text_h + 10.0 } else { 0.0 } + ch + 14.0;
-            Geo { h, pair: 0, below, ctl: (inner, ch), label_w }
-        } else {
-            let h = (text_h + 26.0).max(natural.1 + 22.0).max(50.0);
-            Geo { h, pair: 0, below, ctl: natural, label_w }
+            ctl.0 = ctl.0.min(w);
+            return Geo { h: 8.0 + text + 9.0 + ctl.1 + 8.0, below, ctl, label_w };
         }
+        Geo { h: (text.max(ctl.1) + 16.0).max(if row.half { 40.0 } else { 46.0 }), below, ctl, label_w }
     }
 
     fn pane(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
-        let lang = c.lang;
-        let t = ui.t().clone();
-        let off0 = SIDE + 14.0;
-        let pw = r[2] - off0 - EDGE;
-        let pane = [ui.at(r, off0, pw), r[1], pw, r[3]];
-        let hy = r[1] + 36.0;
-        let title = tab_label(lang, self.tab);
-        let pin_label = tr(lang, "settings.alwaysOnTop");
-        let label_w = ui.measure(pin_label, 12.5, 500).min(pw * 0.4);
-        let pin_w = label_w + 8.0 + 34.0;
-        let pin_off = pw - 44.0 - pin_w;
-        let title_w = pin_off - 12.0;
-        ui.label(title, 20.0, 600, ui.at(pane, 0.0, title_w), title_w, hy, Align::Start, t.text);
-        ui.label(pin_label, 12.5, 500, ui.at(pane, pin_off, label_w), label_w, hy, Align::Start, t.muted);
-        self.hot.push([ui.at(pane, pin_off, pin_w), hy - 16.0, pin_w, 32.0]);
-        if ui.toggle(ui.at(pane, pin_off + label_w + 8.0, 34.0), hy, s.settings_always_on_top) {
-            s.settings_always_on_top = !s.settings_always_on_top;
-            p.changed = true;
-        }
-        let close = [ui.at(pane, pw - 32.0, 32.0), hy - 16.0, 32.0, 32.0];
-        self.hot.push(close);
-        if ui.icon_button(close, glyph::CLOSE, 13.0, t.muted, None) {
-            p.close = true;
-        }
-        let area = [pane[0], r[1] + 72.0, pw, r[3] - 72.0 - 8.0];
-        // Room for the scroll thumb at the reading end.
-        let cw = pw - 10.0;
+        let (lang, k) = (c.lang, self.k);
+        let sheet = [r[0] + SIDE, r[1] + EDGE, r[2] - SIDE - EDGE, r[3] - 2.0 * EDGE];
+        k.raised(ui, sheet, 16.0, k.sheet, 3.0, 8.0);
+        let (x, w) = (sheet[0] + INSET, sheet[2] - 2.0 * INSET);
+        self.header(ui, sheet, s, p, lang);
         let tb = table();
-        // Sizes first: the cards are drawn behind their rows.
-        let mut blocks: Vec<(String, Vec<String>, Vec<(usize, Geo)>)> = Vec::new();
         let tab = self.tab;
-        for (si, sec) in tb.secs.iter().enumerate().filter(|(_, x)| x.tab == tab).collect::<Vec<_>>() {
-            let desc = self.sec_desc(sec, s, lang).map(|d| self.wrap_text(ui, &d, 12.0, cw - 2.0 * INSET)).unwrap_or_default();
-            let mut rows = Vec::new();
-            let shown: Vec<usize> = tb.rows.iter().enumerate().filter(|(_, x)| x.sec == si && (x.show)(s)).map(|(i, _)| i).collect();
-            for i in shown {
-                rows.push((i, self.geo(ui, &tb.rows[i], cw, s, c)));
+        // Sizes first: the tabs and the scroll thumb need them.
+        let secs: Vec<usize> = (0..tb.secs.len()).filter(|&i| tb.secs[i].tab == tab).collect();
+        let named = secs.len() > 1;
+        let mut blocks: Vec<Block> = Vec::with_capacity(secs.len());
+        let mut y = 0.0;
+        for (n, &si) in secs.iter().enumerate() {
+            let sec = &tb.secs[si];
+            let top = y;
+            y += if n > 0 { 33.0 } else { 22.0 };
+            // The pictures of the themes say what they are; a page of one section has its own title.
+            let title = named && !(n == 0 && tab == Tab::Appearance);
+            let title_y = y;
+            if title {
+                y += 24.0;
             }
-            blocks.push((sec.title.text(lang), desc, rows));
-        }
-        let head_h = |desc: &Vec<String>| 34.0 + desc.len() as f32 * 16.0 + if desc.is_empty() { 0.0 } else { 6.0 };
-        let content: f32 = blocks.iter().map(|(_, d, rows)| head_h(d) + rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum::<f32>() + 18.0).sum();
-        let id = ui.id(PANE);
-        if self.shown_tab != Some(self.tab) {
-            self.shown_tab = Some(self.tab);
-            ui.input.scroll.remove(&id);
-        }
-        let card_x = ui.at(area, 0.0, cw);
-        // The scroll thumb's strip at the reading end.
-        self.hot.push([ui.at(area, cw - 2.0, 14.0), area[1], 14.0, area[3]]);
-        let mut cards = Vec::new();
-        ui.scroll(PANE, area, content, |ui, off| {
-            let mut y = area[1] - off;
-            for (title, desc, rows) in &blocks {
-                // 2.x: one card per section, its title and description inside, a hairline border.
-                let card_h: f32 = head_h(desc) + rows.iter().filter(|(_, g)| g.pair != 2).map(|(_, g)| g.h).sum::<f32>();
-                ui.quad(Quad::new(card_x, y, cw, card_h, t.card).radius(CARD_R).border(1.0, veil(&t, 0.08)));
-                // Clipped to the visible pane: a card scrolled up must not cover the title bar.
-                let (top, bottom) = (y.max(area[1]), (y + card_h).min(area[1] + area[3]));
-                if bottom > top {
-                    cards.push([card_x, top, cw, bottom - top]);
+            let desc = self.sec_desc(sec, s, lang).map(|d| self.wrap_text(ui, &d, 13.0, w.min(HINT_W + 60.0))).unwrap_or_default();
+            y += desc.len() as f32 * 19.0 + if desc.is_empty() { 0.0 } else { 6.0 };
+            let mut rows: Vec<(usize, Geo, [f32; 4])> = Vec::new();
+            let mut left_open = None;
+            for (i, row) in tb.rows.iter().enumerate().filter(|(_, x)| x.sec == si) {
+                if !(row.show)(s) {
+                    continue;
                 }
-                let tx = ui.at(area, INSET, cw - 2.0 * INSET);
-                ui.label(title, 13.5, 600, tx, cw - 2.0 * INSET, y + 22.0, Align::Start, t.text);
-                for (n, l) in desc.iter().enumerate() {
-                    ui.label(l, 12.0, 400, tx, cw - 2.0 * INSET, y + 40.0 + n as f32 * 16.0, Align::Start, t.muted);
-                }
-                y += head_h(desc);
-                for (k, &(i, g)) in rows.iter().enumerate() {
-                    let half = cw / 2.0;
-                    let rect = match g.pair {
-                        1 => [ui.at([card_x, y, cw, g.h], 0.0, half), y, half, g.h],
-                        2 => [ui.at([card_x, y, cw, g.h], half, half), y, half, g.h],
-                        _ => [card_x, y, cw, g.h],
-                    };
-                    if g.pair != 2 && g.h > 0.0 && rows[..k].iter().any(|(_, q)| q.h > 0.0) {
-                        ui.hairline(card_x + INSET, y, cw - 2.0 * INSET);
-                    }
-                    if g.pair == 2 {
-                        ui.quad(Quad::new(card_x + half - 0.5, y + 14.0, 1.0, g.h - 28.0, t.track));
-                    }
-                    if self.jump == Some(i) {
-                        self.jump = None;
-                        self.flash = Some((i, Instant::now()));
-                        ui.input.scroll.insert(id, (y + off - area[1] - 8.0).max(0.0));
-                        ui.moving = true;
-                    }
-                    if self.flash.is_some_and(|(f, at)| f == i && at.elapsed() < FLASH) {
-                        ui.quad(Quad::new(rect[0] + 3.0, rect[1] + 3.0, rect[2] - 6.0, rect[3] - 6.0, [0.0; 4]).radius(CARD_R - 3.0).border(1.5, t.accent));
-                    }
-                    // Rows out of view are still laid out (their sizes), not drawn.
-                    if y + g.h >= area[1] && y <= area[1] + area[3] {
-                        self.row(ui, i, &tb.rows[i], g, rect, s, c, p);
-                    }
-                    if g.pair != 1 {
+                let cell = if row.half { (w - GAP) / 2.0 } else { w };
+                let g = self.geo(ui, row, cell, s, c);
+                match left_open.take().filter(|_| row.half) {
+                    // The second of two on a line.
+                    Some(at) => rows.push((i, g, [cell + GAP, at, cell, g.h])),
+                    None => {
+                        rows.push((i, g, [0.0, y, cell, g.h]));
+                        left_open = row.half.then_some(y);
                         y += g.h;
                     }
                 }
-                y += 18.0;
+            }
+            y += 6.0 + if n + 1 < secs.len() { 10.0 } else { 0.0 };
+            blocks.push(Block { sec: si, top, title: title.then_some(title_y), desc, rows });
+        }
+        let content = y + 34.0;
+        let id = ui.id(PANE);
+        if self.shown_tab != Some(tab) {
+            self.shown_tab = Some(tab);
+            self.section = None;
+            ui.input.scroll.remove(&id);
+        }
+        let head = sheet[1] + if named { 90.0 } else { 56.0 };
+        let area = [sheet[0], head, sheet[2] - 3.0, sheet[1] + sheet[3] - head];
+        let max = (content - area[3]).max(0.0);
+        if named {
+            self.sections(ui, [sheet[0], sheet[1] + 55.0, sheet[2], 34.0], &blocks, max, lang);
+        }
+        ui.quad(Quad::new(sheet[0], head - 1.0, sheet[2], 1.0, k.line));
+        // The scroll thumb's strip.
+        self.hot.push([area[0] + area[2] - 12.0, area[1], 12.0, area[3]]);
+        let mut cards = Vec::new();
+        listing(ui, PANE, area, content, |ui, off| {
+            let at = |y: f32| area[1] + y - off;
+            for (n, b) in blocks.iter().enumerate() {
+                if n > 0 {
+                    ui.quad(Quad::new(x, at(b.top), w, 1.0, k.line));
+                }
+                let mut y = b.title.map_or(b.top + 22.0, |t| {
+                    ui.label(&tb.secs[b.sec].title.text(lang), 15.0, 650, x, w, at(t) + 11.0, Align::Start, k.ink);
+                    t + 24.0
+                });
+                for l in &b.desc {
+                    ui.label(l, 13.0, 400, x, w, at(y) + 9.5, Align::Start, k.muted);
+                    y += 19.0;
+                }
+                for &(i, g, rect) in &b.rows {
+                    if g.h <= 0.0 {
+                        continue;
+                    }
+                    let rect = [x + rect[0], at(rect[1]), rect[2], rect[3]];
+                    if self.jump == Some(i) {
+                        self.jump = None;
+                        self.flash = Some((i, Instant::now()));
+                        self.section = None;
+                        ui.input.scroll.insert(id, (rect[1] + off - area[1] - 60.0).clamp(0.0, max));
+                        ui.moving = true;
+                    }
+                    if self.flash.is_some_and(|(f, at)| f == i && at.elapsed() < FLASH) {
+                        ui.quad(Quad::new(rect[0] - 9.0, rect[1] - 1.0, rect[2] + 18.0, rect[3] + 2.0, [0.0; 4]).radius(13.0).border(2.0, k.accent));
+                    }
+                    // Rows out of view still count as the keyboard's stops; what they paint is cut off.
+                    self.row(ui, i, &tb.rows[i], g, rect, s, c, p);
+                    let (top, bottom) = (rect[1].max(area[1]), (rect[1] + rect[3]).min(area[1] + area[3]));
+                    if bottom > top {
+                        cards.push([rect[0], top, rect[2], bottom - top]);
+                    }
+                }
             }
         });
         self.hot.extend(cards);
-        // A jump to a row its tab hides (a switch it depends on is off) lands on the tab.
+        // A jump to a row its page hides (a switch it depends on is off) lands on the page.
         self.jump = None;
         if self.flash.is_some_and(|(_, at)| at.elapsed() >= FLASH) {
             self.flash = None;
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn row(&mut self, ui: &mut Ui, i: usize, row: &Row, g: Geo, rect: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
-        let lang = c.lang;
-        let t = ui.t().clone();
-        let inner = [rect[0] + INSET, rect[1], rect[2] - 2.0 * INSET, rect[3]];
-        let labelled = !matches!(row.label, Label::None);
-        if labelled {
-            let hint = self.hint(row, lang);
-            let lines = hint.as_ref().map(|(h, _)| self.wrap_text(ui, h, 11.5, g.label_w)).unwrap_or_default();
-            let th = 18.0 + lines.len() as f32 * 15.0;
-            let top = if g.below { rect[1] + 14.0 } else { rect[1] + (rect[3] - th) / 2.0 };
-            let x = ui.at(inner, 0.0, g.label_w);
-            ui.label(&row.label.text(lang), 13.0, 500, x, g.label_w, top + 9.0, Align::Start, t.text);
-            let color = if hint.as_ref().is_some_and(|(_, tested)| *tested) { t.accent } else { t.muted };
-            for (n, l) in lines.iter().enumerate() {
-                ui.label(l, 11.5, 400, x, g.label_w, top + 18.0 + 7.5 + n as f32 * 15.0, Align::Start, color);
-            }
+    /// The page's name, « Always on top » and the close button.
+    fn header(&mut self, ui: &mut Ui, sheet: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) {
+        let k = self.k;
+        let cy = sheet[1] + 31.0;
+        let close = [sheet[0] + sheet[2] - 46.0, cy - 15.0, 30.0, 30.0];
+        let pin = tr(lang, "settings.alwaysOnTop");
+        let pw = ui.measure(pin, 12.5, 500).ceil() + 41.0;
+        let chip = [close[0] - 8.0 - pw, cy - 15.0, pw, 30.0];
+        let tx = sheet[0] + INSET;
+        ui.label(tab_label(lang, self.tab), 22.0, 650, tx, chip[0] - tx - 12.0, cy, Align::Start, k.ink);
+        let on = s.settings_always_on_top;
+        let hover = ui.hovered(chip);
+        let ink = if on { k.on_go } else if hover { k.ink } else { k.muted };
+        if on || hover {
+            ui.quad(Quad::new(chip[0], chip[1], chip[2], chip[3], if on { k.go } else { k.ctl }).radius(15.0));
         }
-        let ctl = if g.below {
-            [ui.at(inner, 0.0, inner[2]), rect[1] + rect[3] - 14.0 - g.ctl.1, inner[2], g.ctl.1]
-        } else {
-            [ui.at(inner, inner[2] - g.ctl.0, g.ctl.0), rect[1] + (rect[3] - g.ctl.1) / 2.0, g.ctl.0, g.ctl.1]
-        };
-        self.control(ui, i, row, ctl, g.below, s, c, p);
+        skin::icon(ui, "pin", chip[0] + 16.5, cy, 15.0, ink);
+        ui.label(pin, 12.5, 500, chip[0] + 30.0, pw - 38.0, cy, Align::Start, ink);
+        self.hot.extend([chip, close]);
+        ui.choice(on);
+        if ui.clicked(chip) {
+            s.settings_always_on_top = !on;
+            p.changed = true;
+        }
+        if k.round(ui, close, bi(lang, "", "Close"), "x", 16.0, false) {
+            p.close = true;
+        }
+    }
+
+    /// The page's sections as tabs: a click scrolls to one, scrolling moves the mark.
+    fn sections(&mut self, ui: &mut Ui, r: [f32; 4], blocks: &[Block], max: f32, lang: Lang) {
+        let k = self.k;
+        let id = ui.id(PANE);
+        let to = ui.input.scroll.get(&id).copied().unwrap_or(0.0);
+        // The last sections may be too short to reach the top: a click still marks the one it was on.
+        let clicked = self.section.filter(|&(_, at)| (at - to).abs() < 0.5).map(|(n, _)| n);
+        let on = clicked.unwrap_or_else(|| if max > 0.0 && to >= max - 1.0 { blocks.len() - 1 } else { blocks.iter().rposition(|b| b.top <= to + 60.0).unwrap_or(0) });
+        let names: Vec<String> = blocks.iter().map(|b| table().secs[b.sec].title.text(lang)).collect();
+        let widths: Vec<f32> = names.iter().map(|n| ui.measure(n, 13.0, 600).ceil() + 18.0).collect();
+        let total = widths.iter().sum::<f32>() + 4.0 * (widths.len() - 1) as f32;
+        let area = [r[0] + 17.0, r[1], r[2] - 34.0, r[3]];
+        // More than fit: the marked one stays in the middle.
+        let before = widths[..on].iter().sum::<f32>() + 4.0 * on as f32;
+        let shift = (before + widths[on] / 2.0 - area[2] / 2.0).clamp(0.0, (total - area[2]).max(0.0));
+        self.hot.push([area[0], area[1], total.min(area[2]), area[3]]);
+        let mut pick = None;
+        ui.clipped(area, |ui| {
+            let mut x = area[0] - shift;
+            for (n, (name, w)) in names.iter().zip(&widths).enumerate() {
+                let b = [x, r[1], *w, r[3]];
+                let ink = if n == on || ui.hovered(b) { k.ink } else { k.muted };
+                ui.label(name, 13.0, if n == on { 600 } else { 500 }, x, *w, r[1] + 17.0, Align::Center, ink);
+                if n == on {
+                    ui.quad(Quad::new(x + 9.0, r[1] + r[3] - 3.0, w - 18.0, 3.0, k.accent).radius(1.5));
+                }
+                ui.choice(n == on);
+                // Cut off at the strip's end: only what shows can be clicked.
+                if ui.clicked(b) && (ui.input.kb_activate || inside(area, ui.input.cursor)) {
+                    pick = Some(n);
+                }
+                x += w + 4.0;
+            }
+        });
+        if let Some(n) = pick {
+            let at = blocks[n].top.min(max);
+            self.section = Some((n, at));
+            ui.scroll_to(PANE, at);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn control(&mut self, ui: &mut Ui, i: usize, row: &Row, r: [f32; 4], below: bool, s: &mut Settings, c: &Ctx, p: &mut Pending) {
-        let lang = c.lang;
-        let t = ui.t().clone();
+    fn row(&mut self, ui: &mut Ui, i: usize, row: &Row, g: Geo, rect: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let (lang, k) = (c.lang, self.k);
+        let title = row.label.text(lang);
+        if row.bare {
+            ui.name(&title);
+            return self.control(ui, i, row, [rect[0], rect[1] + 4.0, rect[2], g.ctl.1], s, c, p);
+        }
+        let mut inner = rect;
+        if row.sub {
+            ui.quad(Quad::new(rect[0] + 4.0, rect[1] + 8.0, 2.0, rect[3] - 16.0, k.line).radius(1.0));
+            inner = [rect[0] + SUB, rect[1], rect[2] - SUB, rect[3]];
+        }
+        let hint = self.hint(row, lang);
+        let lines = hint.as_ref().map(|(h, _)| self.wrap_text(ui, h, 12.0, g.label_w.min(HINT_W))).unwrap_or_default();
+        let th = 20.0 + lines.len() as f32 * 18.0;
+        // A control that opened under itself (the cities found) leaves its label on the first line.
+        let open = matches!(row.ctl, Ctl::Custom(Custom::Weather | Custom::SaveRecipe));
+        let top = if g.below { rect[1] + 8.0 } else if open { rect[1] + 14.0 } else { rect[1] + (rect[3] - th) / 2.0 };
+        ui.label(&title, 13.5, 500, inner[0], g.label_w, top + 10.0, Align::Start, k.ink);
+        let color = if hint.as_ref().is_some_and(|(_, now)| *now) { k.link } else { k.muted };
+        for (n, l) in lines.iter().enumerate() {
+            ui.label(l, 12.0, 400, inner[0], g.label_w, top + 29.0 + n as f32 * 18.0, Align::Start, color);
+        }
+        let ctl = if g.below {
+            [inner[0], rect[1] + rect[3] - 8.0 - g.ctl.1, g.ctl.0, g.ctl.1]
+        } else {
+            [inner[0] + inner[2] - g.ctl.0, rect[1] + (rect[3] - g.ctl.1) / 2.0, g.ctl.0, g.ctl.1]
+        };
+        // The control is called by its label, not by the hint's last line.
+        ui.name(&title);
+        self.control(ui, i, row, ctl, s, c, p);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control(&mut self, ui: &mut Ui, i: usize, row: &Row, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let (lang, k) = (c.lang, self.k);
         let cy = r[1] + r[3] / 2.0;
         match row.ctl {
             Ctl::Toggle(get, set) => {
                 let on = get(s);
-                if ui.toggle_large_id(i as u64 + 1, r[0], cy, on) {
+                if k.switch(ui, i as u64 + 1, r[0], cy, on) {
                     set(s, !on);
                     p.changed = true;
                 }
             }
-            Ctl::Seg { values, get, set, name, dot } => {
+            Ctl::Seg { values, get, set, name } => {
                 let cur = get(s);
-                let items: Vec<(String, Option<Rgba>, bool)> = values.iter().map(|v| (name(lang, v), dot.map(|d| d(v)), *v == cur)).collect();
-                if let Some(k) = pills_in(ui, r, &items, !below, true) {
-                    if values[k] != cur {
-                        set(s, values[k]);
+                let labels: Vec<String> = values.iter().map(|v| name(lang, v)).collect();
+                if let Some(n) = k.seg(ui, (r[0], r[1]), r[2] + 0.5, &labels, values.iter().position(|v| *v == cur), false) {
+                    if values[n] != cur {
+                        set(s, values[n]);
                         p.changed = true;
                     }
                 }
             }
+            Ctl::Dots { values, get, set } => {
+                let cur = get(s);
+                let mut x = r[0];
+                for v in values {
+                    let on = *v == cur;
+                    let w = if v.is_empty() { self.auto_w(ui, lang) } else { DOT };
+                    let b = [x, r[1], w, DOT];
+                    match theme::hex(v) {
+                        Some(color) => ui.quad(Quad::new(b[0], b[1], w, DOT, color).radius(DOT / 2.0).border(1.0, k.edge(0.18))),
+                        None => {
+                            ui.quad(Quad::new(b[0], b[1], w, DOT, k.ctl).radius(DOT / 2.0));
+                            ui.label(tr(lang, "settings.timeAuto"), 12.0, 500, x, w, cy, Align::Center, k.ink);
+                        }
+                    }
+                    if on {
+                        k.ring(ui, b, DOT / 2.0);
+                    }
+                    if !v.is_empty() {
+                        ui.name(&format!("{} {v}", row.label.text(lang)));
+                    }
+                    ui.choice(on);
+                    if ui.clicked(b) && !on {
+                        set(s, v);
+                        p.changed = true;
+                    }
+                    x += w + 9.0;
+                }
+            }
             Ctl::Slider { get, set, min, max, step, fmt } => {
                 let v = get(s);
-                let vw = 56.0;
-                let tw = r[2] - vw - 12.0;
-                let track = [ui.at(r, 0.0, tw), cy - 2.0, tw, 4.0];
                 let frac = ((v - min) / (max - min)).clamp(0.0, 1.0) as f32;
-                let rtl = ui.rtl();
+                let track = [r[0], r[1], r[2] - 62.0, r[3]];
                 let rainbow = get as usize == (accent_hue as GetF) as usize;
-                if let Some(f) = ui.slider(100 + i as u64, track, frac, if rainbow { [0.0; 4] } else { t.accent }, rtl, (step / (max - min)) as f32) {
-                    let nv = ((min + f as f64 * (max - min)) / step).round() * step;
-                    let nv = nv.clamp(min, max);
+                if let Some(f) = k.slider(ui, 100 + i as u64, track, frac, (step / (max - min)) as f32, rainbow) {
+                    let nv = (((min + f as f64 * (max - min)) / step).round() * step).clamp(min, max);
                     if (nv - v).abs() > 1e-9 {
                         set(s, nv);
                         p.changed = true;
                     }
                 }
-                if rainbow {
-                    // Six 60° bands, red -> red, then the knob in the chosen colour.
-                    let bw = tw / 6.0;
-                    for k in 0..6 {
-                        let h = |d: f64| theme::hex(&hue_hex(k as f64 * 60.0 + d)).unwrap_or([1.0; 4]);
-                        let x = track[0] + if rtl { tw - (k + 1) as f32 * bw } else { k as f32 * bw };
-                        let (a, z) = if rtl { (h(60.0), h(0.0)) } else { (h(0.0), h(60.0)) };
-                        ui.quad(Quad::new(x - 0.5, cy - 4.0, bw + 1.0, 8.0, a).radius(if k == 0 || k == 5 { 4.0 } else { 0.0 }).ramp(1.0, [0.0, 0.5, 1.0], [a, h(30.0), z]));
-                    }
-                    let f = ((get(s) - min) / (max - min)).clamp(0.0, 1.0) as f32;
-                    let kx = track[0] + if rtl { (1.0 - f) * tw } else { f * tw };
-                    let c = theme::hex(&s.accent).unwrap_or([1.0; 4]);
-                    ui.quad(Quad::new(kx - 8.0, cy - 8.0, 16.0, 16.0, c).radius(8.0).border(2.5, [1.0; 4]));
-                }
-                let value = fmt(lang, get(s));
-                ui.label_ltr(&value, 12.0, 500, ui.at(r, r[2] - vw, vw), vw, cy, if rtl { Align::Start } else { Align::End }, t.muted);
+                ui.label_ltr(&fmt(lang, get(s)), 13.0, 500, r[0] + r[2] - 56.0, 56.0, cy, Align::End, k.ink);
             }
-            Ctl::Text(f) => self.field(ui, i, 0, f, r, s, p),
-            Ctl::Pair(a, b) => {
-                let w = (r[2] - 8.0) / 2.0;
-                self.field(ui, i, 0, a, [ui.at(r, 0.0, w), r[1], w, r[3]], s, p);
-                self.field(ui, i, 1, b, [ui.at(r, w + 8.0, w), r[1], w, r[3]], s, p);
+            Ctl::Text(f, _) => self.field(ui, i, 0, f, r, s, p),
+            Ctl::Pair(a, b, [aw, bw]) => {
+                // Narrower than the two want: both give.
+                let z = r[2] / (aw + 8.0 + bw);
+                self.field(ui, i, 0, a, [r[0], r[1], aw * z, r[3]], s, p);
+                self.field(ui, i, 1, b, [r[0] + (aw + 8.0) * z, r[1], bw * z, r[3]], s, p);
             }
             Ctl::Actions(list) => {
-                let items: Vec<(String, Option<Rgba>, bool)> = list.iter().map(|(l, _)| (l.text(lang), None, false)).collect();
-                if let Some(k) = pills(ui, r, &items, !below) {
-                    self.run(list[k].1, s, p, lang);
+                let labels: Vec<String> = list.iter().map(|(l, _)| l.text(lang)).collect();
+                let boxes = button_layout(ui, &labels, r[2] + 0.5).0;
+                for ((b, l), (_, cmd)) in boxes.iter().zip(&labels).zip(list) {
+                    let face = if *cmd == Cmd::Picker { Face::Go } else { Face::Plain };
+                    if k.button(ui, [r[0] + b[0], r[1] + b[1], b[2], b[3]], l, face) {
+                        self.run(*cmd, s, p, lang);
+                    }
                 }
             }
             Ctl::Info(f, btn) => {
-                let bw = btn.map_or(0.0, |(l, _)| pill_w(ui, &l.text(lang), false) + 8.0);
-                let tw = r[2] - bw;
-                let line = f(c);
-                ui.label(&line, 12.0, 400, ui.at(r, 0.0, tw), tw, cy, if below { Align::Start } else { Align::End }, t.muted);
+                let bw = btn.map_or(0.0, |(l, _)| button_w(ui, &l.text(lang)) + 10.0);
+                ui.label(&f(c), 13.0, 400, r[0], r[2] - bw, cy, Align::Start, k.muted);
                 if let Some((l, cmd)) = btn {
-                    let w = bw - 8.0;
-                    if pills(ui, [ui.at(r, r[2] - w, w), cy - PILL_H / 2.0, w, PILL_H], &[(l.text(lang), None, false)], false).is_some() {
+                    if k.button(ui, [r[0] + r[2] - bw + 10.0, r[1], bw - 10.0, r[3]], &l.text(lang), Face::Plain) {
                         self.run(cmd, s, p, lang);
                     }
                 }
             }
-            Ctl::Custom(k) => self.custom(ui, k, r, s, c, p),
+            Ctl::Keys(keys) => {
+                let mut x = r[0];
+                for l in keys {
+                    let l = l.text(lang);
+                    let w = ui.measure(&l, 13.0, 500).ceil() + 18.0;
+                    ui.quad(Quad::new(x, r[1] + 1.0, w, r[3], k.line).radius(7.0));
+                    ui.quad(Quad::new(x, r[1], w, r[3] - 1.0, k.ctl).radius(7.0).border(1.0, k.line));
+                    ui.label(&l, 13.0, 500, x, w, cy - 0.5, Align::Center, k.ink);
+                    x += w + 8.0;
+                }
+            }
+            Ctl::Custom(custom) => self.custom(ui, custom, r, s, c, p),
         }
     }
 
@@ -2055,14 +2405,21 @@ impl State {
         // While typing, the field scrolls to keep the caret in view.
         let shown = if focused { self.edit.clone() } else { (f.get)(s) };
         let placeholder = ui_dyn(ui.cx.lang, f.placeholder).unwrap_or(f.placeholder);
-        ui.text_field(r, &shown, placeholder, focused.then_some(&mut self.caret), 12.5);
-        if focused {
-            self.zone = Some(r);
-        }
-        if ui.clicked(r) && !focused {
+        if self.entry(ui, r, &shown, placeholder, focused, &row_title(ui.cx.lang, i)) {
             let initial = (f.get)(s);
             self.focus_on(Focus::Field(i, sub), initial, s, p);
         }
+    }
+
+    /// A text field that has the keyboard when `focused`; true when it is to get it.
+    fn entry(&mut self, ui: &mut Ui, r: [f32; 4], text: &str, placeholder: &str, focused: bool, name: &str) -> bool {
+        self.k.field(ui, r, text, placeholder, focused.then_some(&mut self.caret));
+        if focused {
+            self.zone = Some(r);
+        }
+        ui.name(name);
+        ui.field();
+        ui.clicked(r) && !focused
     }
 
     fn run(&mut self, cmd: Cmd, s: &mut Settings, p: &mut Pending, lang: Lang) {
@@ -2081,241 +2438,440 @@ impl State {
 
     /// Settings › Widgets › Hidden icons size: − / slider / + in logical px; opens the real flyout on the dock.
     fn tray_size_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending) {
-        let t = ui.t().clone();
-        let rtl = ui.rtl();
+        let k = self.k;
         // « Medium » is the card's own default, so it moves with the card's scale, not always with the bar.
         let dock_size = crate::widgets::tray::flyout_size(&theme::size(&s.size), s);
-        let min_px = MIN_TRAY_ICON_SIZE as f32;
-        let max_px = MAX_TRAY_ICON_SIZE as f32;
+        let (min_px, max_px) = (MIN_TRAY_ICON_SIZE as f32, MAX_TRAY_ICON_SIZE as f32);
         let cur_px = crate::widgets::tray::tray_icon_px(&dock_size, &s.tray_icon_size);
-
-        let bar = [r[0], r[1], r[2], 28.0];
-        let cy = (bar[1] + bar[3] / 2.0).round();
-        let btn_s = 26.0;
-        let readout_w = 50.0;
-        let minus = [ui.at(bar, 0.0, btn_s), cy - btn_s / 2.0, btn_s, btn_s];
-        let plus_off = bar[2] - readout_w - 8.0 - btn_s;
-        let plus = [ui.at(bar, plus_off, btn_s), cy - btn_s / 2.0, btn_s, btn_s];
-        let track_off = btn_s + 12.0;
-        let track_w = (plus_off - track_off - 12.0).max(40.0);
-        let track = [ui.at(bar, track_off, track_w), cy - 2.0, track_w, 4.0];
-
+        let b = 28.0;
         let mut next_px = None;
-        let mut interacted = false;
-        for (rect, label, delta) in [(minus, "−", -1.0f32), (plus, "+", 1.0f32)] {
-            ui.quad(Quad::new(rect[0], rect[1], rect[2], rect[3], if ui.hovered(rect) { t.card_hover } else { t.track }).radius(btn_s / 2.0));
-            ui.label_ltr(label, 14.0, 600, rect[0], rect[2], cy, Align::Center, t.text);
-            if ui.clicked(rect) {
-                interacted = true;
+        let lang = ui.cx.lang;
+        for (x, id, name, delta) in [(r[0], "minus", bi(lang, "", "Smaller"), -1.0f32), (r[0] + r[2] - b, "plus", bi(lang, "", "Larger"), 1.0)] {
+            if k.round(ui, [x, r[1], b, b], name, id, 14.0, true) {
                 next_px = Some((cur_px + delta).clamp(min_px, max_px));
             }
         }
+        let track = [r[0] + b + 8.0, r[1], r[2] - 2.0 * (b + 8.0) - 62.0, b];
         let frac = ((cur_px - min_px) / (max_px - min_px)).clamp(0.0, 1.0);
-        if let Some(f) = ui.slider(980, track, frac, t.accent, rtl, 1.0 / (max_px - min_px)) {
-            interacted = true;
+        ui.name(bi(lang, "", "Exact size"));
+        if let Some(f) = k.slider(ui, 980, track, frac, 1.0 / (max_px - min_px), false) {
             next_px = Some((min_px + f * (max_px - min_px)).round().clamp(min_px, max_px));
         }
-        if ui.input.active == Some(ui.id(980)) {
-            interacted = true;
-        }
-        if interacted {
+        if next_px.is_some() || ui.input.active == Some(ui.id(980)) {
             p.cmds.push(Do::PreviewTray);
         }
-        if let Some(px) = next_px {
-            if (px - cur_px).abs() >= 0.5 {
-                set_tray_icon_px(s, &dock_size, px);
-                p.changed = true;
-            }
+        if let Some(px) = next_px.filter(|px| (px - cur_px).abs() >= 0.5) {
+            set_tray_icon_px(s, &dock_size, px);
+            p.changed = true;
         }
-        let live_px = crate::widgets::tray::tray_icon_px(&dock_size, &s.tray_icon_size);
-        let readout = format!("{} px", live_px.round() as i32);
-        ui.label_ltr(&readout, 12.0, 600, ui.at(bar, bar[2] - readout_w, readout_w), readout_w, cy, if rtl { Align::Start } else { Align::End }, t.muted);
+        let live = crate::widgets::tray::tray_icon_px(&dock_size, &s.tray_icon_size);
+        ui.label_ltr(&format!("{} px", live.round() as i32), 13.0, 500, track[0] + track[2] + 6.0, 56.0, r[1] + b / 2.0, Align::End, k.ink);
     }
 
-    fn custom(&mut self, ui: &mut Ui, k: Custom, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
-        let lang = c.lang;
-        let t = ui.t().clone();
-        match k {
-            Custom::Modules => {
-                // « Turn all on » while some are off: a whole catalogue switched off by hand is a long way back.
-                let all_on = lucent_core::i18n::ui(lang, "modules.allOn");
-                let pill_w = if s.disabled_modules.is_empty() { 0.0 } else { ui.measure(all_on, 12.0, 600) + 16.0 + 10.0 };
-                if pill_w > 0.0 && ui.pill_button(ui.at(r, r[2] - pill_w + 10.0, pill_w - 10.0), r[1] + FIELD_H / 2.0, all_on, 12.0, false).1 {
-                    s.disabled_modules.clear();
+    /// A grid of theme swatches: the one clicked. `sun`, `moon`: which are the day's and the night's.
+    fn swatches(&self, ui: &mut Ui, r: [f32; 4], ids: &[&'static str], s: &Settings, lang: Lang) -> Option<&'static str> {
+        let k = self.k;
+        let cur = self.theme_now(s);
+        let two = self.slot(s).is_some();
+        let names = theme_names(lang, ids);
+        let cols = cols(ui, &names, r[2], 10);
+        let mut pick = None;
+        for (n, id) in ids.iter().enumerate() {
+            let c = grid_cell(r, n, cols);
+            let on = *id == cur;
+            if k.cell(ui, c, &names[n], on) && !on {
+                pick = Some(*id);
+            }
+            let q = [c[0] + (c[2] - SWATCH[0]) / 2.0, c[1] + 7.0, SWATCH[0], SWATCH[1]];
+            skin::swatch(ui, &k, id, q, 10.0);
+            if on {
+                k.ring(ui, q, 10.0);
+            }
+            if two {
+                self.badges(ui, s, id, q[0] + q[2] - 8.0, q[1] - 7.0);
+            }
+        }
+        pick
+    }
+
+    fn badges(&self, ui: &mut Ui, s: &Settings, id: &str, x: f32, y: f32) {
+        let day = day_or_night(s, false) == id;
+        if day {
+            self.k.badge(ui, x, y, "sun");
+        }
+        if day_or_night(s, true) == id {
+            self.k.badge(ui, x, if day { y + 20.0 } else { y }, "moon");
+        }
+    }
+
+    fn custom(&mut self, ui: &mut Ui, custom: Custom, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let (lang, k) = (c.lang, self.k);
+        match custom {
+            Custom::Screens => {
+                let labels = self.screen_labels(lang);
+                if let Some(i) = k.seg(ui, (r[0], r[1]), r[2] + 0.5, &labels, Some(self.target), false) {
+                    p.cmds.push(Do::Target(i));
+                }
+            }
+            Custom::Stage => {
+                let Some(night) = self.slot(s) else {
+                    // One theme: under the sky of the window's own look.
+                    skin::sky(ui, [r[0], r[1], r[2], STAGE_H], lang, s, &s.theme, k.dark, None, &theme_name(lang, &s.theme));
+                    return;
+                };
+                let w = (r[2] - 10.0) / 2.0;
+                for (n, name) in [(false, bi(lang, "", "Day")), (true, bi(lang, "", "Night"))] {
+                    let b = [r[0] + if n { w + 10.0 } else { 0.0 }, r[1], w, STAGE_H];
+                    let id = day_or_night(s, n);
+                    skin::sky(ui, b, lang, s, id, n, Some(name), &theme_name(lang, id));
+                    if n == night {
+                        k.ring(ui, b, 16.0);
+                    }
+                    ui.name(&format!("{name}, {}", theme_name(lang, id)));
+                    ui.choice(n == night);
+                    if ui.clicked(b) {
+                        self.night = Some(n);
+                    }
+                }
+            }
+            Custom::Themes => {
+                let cur = self.theme_now(s).to_string();
+                let two = self.slot(s).is_some();
+                let w = (r[2] - 12.0) / 3.0;
+                let mut pick = None;
+                for (n, id) in THEMES[..GLASSES].iter().enumerate() {
+                    let cell = [r[0] + n as f32 * (w + 6.0), r[1], w, GLASS_CELL];
+                    let on = cur == *id;
+                    if k.cell(ui, cell, &theme_name(lang, id), on) && !on {
+                        pick = Some(*id);
+                    }
+                    let q = [cell[0] + 2.0, cell[1] + 7.0, w - 4.0, 38.0];
+                    skin::swatch(ui, &k, id, q, 12.0);
+                    if on {
+                        k.ring(ui, q, 12.0);
+                    }
+                    if two {
+                        self.badges(ui, s, id, q[0] + q[2] - 13.0, q[1] - 5.0);
+                    }
+                }
+                let below = [r[0], r[1] + GLASS_CELL + 8.0, r[2], r[3] - GLASS_CELL - 8.0];
+                if let Some(id) = pick.or(self.swatches(ui, below, &THEMES[GLASSES..], s, lang)) {
+                    self.set_theme(s, id);
                     p.changed = true;
                 }
-                let f = [ui.at(r, 0.0, r[2] - pill_w), r[1], r[2] - pill_w, FIELD_H];
-                let focused = self.focus == Some(Focus::Modules);
-                ui.text_field(f, &self.modules, tr(lang, "modules.filter"), focused.then_some(&mut self.caret), 12.5);
-                if focused {
-                    self.zone = Some(f);
+            }
+            Custom::OldThemes => {
+                let title = tr(lang, "settings.oldThemes");
+                let tw = ui.measure(title, 13.0, 500).ceil();
+                let hint = tr(lang, "settings.oldThemesHint");
+                let hw = ui.measure(hint, 12.0, 400).ceil();
+                let b = [r[0], r[1], (29.0 + tw + hw).min(r[2]), 30.0];
+                let ink = if ui.hovered(b) { k.ink } else { k.muted };
+                let cy = r[1] + 15.0;
+                skin::icon(ui, if self.old_open { "chevron-up" } else { "chevron-down" }, r[0] + 7.5, cy, 15.0, ink);
+                ui.label(hint, 12.0, 400, r[0] + 29.0 + tw, (r[2] - 29.0 - tw).min(hw + 1.0), cy, Align::Start, ink);
+                ui.label(title, 13.0, 500, r[0] + 21.0, tw + 1.0, cy, Align::Start, ink);
+                if ui.clicked(b) {
+                    self.old_open = !self.old_open;
+                    ui.moving = true;
                 }
-                if ui.clicked(f) {
-                    self.focus_on(Focus::Modules, String::new(), s, p);
-                }
-                let col = (r[2] - 16.0) / 2.0;
-                for (n, d) in picker::search(&self.modules, None, lang, &[]).iter().enumerate() {
-                    let y = r[1] + FIELD_H + 10.0 + (n / 2) as f32 * 42.0;
-                    let cell = [ui.at(r, (n % 2) as f32 * (col + 16.0), col), y, col, 42.0];
-                    let on = !s.disabled_modules.iter().any(|m| m == d.id);
-                    let lw = col - 58.0;
-                    ui.label(picker::name(lang, d), 12.5, 500, ui.at(cell, 0.0, lw), lw, y + 21.0, Align::Start, if on { t.text } else { t.muted });
-                    let mod_id = d.id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| h.wrapping_mul(0x1000_0000_01b3) ^ b as u64);
-                    if ui.toggle_large_id(mod_id, ui.at(cell, col - 46.0, 46.0), y + 21.0, on) {
-                        if on {
-                            s.disabled_modules.push(d.id.into());
-                        } else {
-                            s.disabled_modules.retain(|m| m != d.id);
-                        }
+                // Folded a frame ago it had no room yet.
+                if self.old_open && r[3] > 40.0 {
+                    if let Some(id) = self.swatches(ui, [r[0], r[1] + 34.0, r[2], r[3] - 34.0], &OLD_THEMES, s, lang) {
+                        self.set_theme(s, id);
                         p.changed = true;
                     }
                 }
             }
-            Custom::TraySize => self.tray_size_block(ui, r, s, p),
-            Custom::Screens => {
-                if !s.bars_per_screen || self.screens < 2 {
-                    return;
-                }
-                let mut items = vec![(screens_text(lang, 2).to_string(), None, self.target == 0)];
-                items.extend((1..=self.screens).map(|n| (format!("{} {n}", screens_text(lang, 3)), None, self.target == n)));
-                if let Some(i) = pills(ui, [r[0], r[1], r[2], PILL_H], &items, false) {
-                    p.cmds.push(Do::Target(i));
+            Custom::GlassStyle => {
+                let now = self.style_now(s);
+                if let Some(n) = k.seg(ui, (r[0], r[1]), r[2], &style_labels(lang), STYLE_IDS.iter().position(|v| Some(*v) == now), true) {
+                    if now != Some(STYLE_IDS[n]) {
+                        self.set_style(s, STYLE_IDS[n]);
+                        p.changed = true;
+                    }
                 }
             }
-            Custom::Recipes => {
-                let apply = tr(lang, "recipes.apply").to_string();
-                let aw = pill_w(ui, &apply, false);
-                let save = tr(lang, "recipes.saveCurrent");
-                let save_w = pill_w(ui, save, false);
-                let name_w = (r[2] - save_w - 8.0).max(0.0);
-                let field = [ui.at(r, 0.0, name_w), r[1], name_w, FIELD_H];
-                let focused = self.focus == Some(Focus::Preset);
-                ui.text_field(field, &self.preset_name, tr(lang, "recipes.nameField"), focused.then_some(&mut self.caret), 12.5);
-                if focused {
-                    self.zone = Some(field);
+            Custom::Tints => {
+                let names = tint_names(lang);
+                let cols = cols(ui, &names, r[2], 8);
+                for (n, id) in TINTS.iter().enumerate() {
+                    let cell = grid_cell(r, n, cols);
+                    let on = s.glass_tint == *id;
+                    if k.cell(ui, cell, &names[n], on) && !on {
+                        s.glass_tint = (*id).into();
+                        p.changed = true;
+                    }
+                    let q = [cell[0] + (cell[2] - SWATCH[0]) / 2.0, cell[1] + 7.0, SWATCH[0], SWATCH[1]];
+                    skin::tint(ui, &k, id, q, 10.0);
+                    if on {
+                        k.ring(ui, q, 10.0);
+                    }
                 }
-                if ui.clicked(field) {
+            }
+            Custom::Font => {
+                let hover = ui.hovered(r);
+                ui.quad(Quad::new(r[0], r[1], r[2], r[3], if hover { k.ctl_hover } else { k.ctl }).radius(10.0));
+                let cy = r[1] + r[3] / 2.0;
+                ui.label(&s.font, 13.0, 500, r[0] + 14.0, r[2] - 42.0, cy, Align::Start, k.ink);
+                skin::icon(ui, "chevron-down", r[0] + r[2] - 17.0, cy, 15.0, k.icon);
+                ui.name(&format!("{}, {}", tr(lang, "settings.font"), s.font));
+                if ui.clicked(r) {
+                    self.menu = Some(r);
+                    self.trap(ui, lucent_render::FONTS.iter().position(|f| *f == s.font).unwrap_or(0));
+                }
+            }
+            Custom::TraySize => self.tray_size_block(ui, r, s, p),
+            Custom::SaveRecipe => {
+                let save = bi(lang, "", "Save");
+                let sw = button_w(ui, save);
+                let focused = self.focus == Some(Focus::Preset);
+                let name = self.preset_name.clone();
+                if self.entry(ui, [r[0], r[1], r[2] - sw - 8.0, FIELD_H], &name, tr(lang, "recipes.nameField"), focused, tr(lang, "recipes.nameField")) {
                     self.focus_on(Focus::Preset, String::new(), s, p);
                     self.preset_error = false;
                 }
-                let button = [ui.at(r, r[2] - save_w, save_w), r[1] + (FIELD_H - PILL_H) / 2.0, save_w, PILL_H];
-                if pills(ui, button, &[(save.into(), None, true)], false).is_some() {
+                if k.button(ui, [r[0] + r[2] - sw, r[1], sw, FIELD_H], save, Face::Go) {
                     self.save_preset(s, p);
                 }
-                let mut top = r[1] + FIELD_H + 12.0;
                 if self.preset_error {
-                    ui.label(tr(lang, "common.error"), 12.0, 500, r[0], r[2], top + 6.0, Align::Start, t.text);
-                    top += 24.0;
+                    ui.label(bi(lang, "", "Give it a name you have not used yet."), 12.0, 400, r[0], r[2], r[1] + FIELD_H + 13.0, Align::Start, k.link);
                 }
-                for (name, bundle) in &self.presets {
-                    let deleting = self.remove_preset.as_ref() == Some(name);
-                    let remove = tr(lang, if deleting { "common.delete" } else { "common.remove" });
-                    let rw = pill_w(ui, remove, false);
-                    let tw = (r[2] - aw - rw - 20.0).max(0.0);
-                    ui.label(name, 13.0, 500, ui.at(r, 0.0, tw), tw, top + PILL_H / 2.0, Align::Start, t.text);
-                    let restore = [ui.at(r, r[2] - rw - aw - 6.0, aw), top, aw, PILL_H];
-                    if pills(ui, restore, &[(apply.clone(), None, false)], false).is_some() {
-                        self.confirm = None;
-                        self.remove_preset = None;
-                        if let Some(items) = crate::presets::apply(bundle, s) {
-                            self.preset_error = false;
-                            p.changed = true;
-                            p.cmds.push(Do::Layout(items));
-                        } else {
-                            self.preset_error = true;
-                        }
-                    }
-                    let b = [ui.at(r, r[2] - rw, rw), top, rw, PILL_H];
-                    if pills(ui, b, &[(remove.into(), None, deleting)], false).is_some() {
-                        if deleting {
-                            p.cmds.push(Do::Preset(name.clone(), None));
-                        } else {
-                            self.remove_preset = Some(name.clone());
-                        }
-                    }
-                    top += 38.0;
-                }
-                let r = [r[0], top, r[2], r[3] - (top - r[1])];
+            }
+            Custom::Presets => self.own_recipes(ui, r, s, p, lang),
+            Custom::Recipes => {
+                let lines = self.recipe_h(ui, r[2], lang).1;
+                let w = (r[2] - 24.0) / 3.0;
                 for (n, rc) in RECIPES.iter().enumerate() {
-                    let y = r[1] + n as f32 * 62.0;
-                    let box_ = [r[0], y, r[2], 56.0];
-                    // Concentric inside the card (16 - 16 → the 8 px floor).
-                    ui.quad(Quad::new(box_[0], box_[1], box_[2], box_[3], t.card_hover).radius(8.0));
-                    let tw = r[2] - aw - 36.0;
-                    let x = ui.at(box_, 12.0, tw);
-                    ui.label(&rc.name(lang), 13.0, 600, x, tw, y + 19.0, Align::Start, t.text);
-                    ui.label(&rc.desc(lang), 11.5, 400, x, tw, y + 38.0, Align::Start, t.muted);
-                    let b = [ui.at(box_, r[2] - 12.0 - aw, aw), y + 14.0, aw, PILL_H];
-                    if pills(ui, b, &[(apply.clone(), None, self.confirm == Some(n))], false).is_some() {
-                        self.confirm = Some(n);
+                    let a = [r[0] + n as f32 * (w + 12.0), r[1], w, r[3]];
+                    ui.quad(Quad::new(a[0], a[1], a[2], a[3], k.ctl).radius(14.0));
+                    skin::mini(ui, [a[0] + 9.0, a[1] + 9.0, w - 18.0, 58.0], rc.theme, rc.layout.len().min(6), rc.position == "top");
+                    ui.label(&rc.name(lang), 13.5, 600, a[0] + 13.0, w - 26.0, a[1] + 85.0, Align::Start, k.ink);
+                    for (l, line) in self.wrap_text(ui, &rc.desc(lang), 12.0, w - 26.0).iter().take(lines).enumerate() {
+                        ui.label(line, 12.0, 400, a[0] + 13.0, w - 26.0, a[1] + 104.0 + l as f32 * 18.0, Align::Start, k.muted);
                     }
-                }
-                if let Some(n) = self.confirm {
-                    let rc = &RECIPES[n];
-                    let y = r[1] + RECIPES.len() as f32 * 62.0 + 4.0;
-                    let name = rc.name(lang);
-                    ui.label(&ui_fill(lang, "recipes.confirmTitle", &[("name", &name)]), 13.0, 600, r[0], r[2], y + 10.0, Align::Start, t.text);
-                    ui.label(tr(lang, "recipes.confirmHint"), 11.5, 400, r[0], r[2], y + 28.0, Align::Start, t.muted);
-                    let items = [(apply.clone(), None, true), (tr(lang, "sysmenu.cancel").to_string(), None, false)];
-                    match pills(ui, [r[0], y + 40.0, r[2], PILL_H], &items, false) {
-                        Some(0) => {
-                            rc.apply(s);
-                            p.changed = true;
-                            p.cmds.push(Do::Layout(rc.items()));
-                            self.confirm = None;
-                        }
-                        Some(_) => self.confirm = None,
-                        None => {}
+                    let apply = tr(lang, "recipes.apply");
+                    let bw = button_w(ui, apply);
+                    ui.name(&format!("{apply}: {}", rc.name(lang)));
+                    if k.button(ui, [a[0] + 13.0, a[1] + a[3] - 41.0, bw, 30.0], apply, Face::Raised) {
+                        self.confirm = Some(n);
+                        self.trap(ui, 1);
                     }
                 }
             }
-            Custom::Weather => {
-                let pr = &s.providers;
-                let current = if pr.weather_city.is_empty() { String::new() } else { format!("{} · {}, {}", pr.weather_city, format::decimal(lang, pr.weather_latitude, 2), format::decimal(lang, pr.weather_longitude, 2)) };
-                ui.label(&current, 12.0, 500, r[0], r[2], r[1] + 9.0, Align::Start, t.muted);
-                let f = [r[0], r[1] + 22.0, r[2], FIELD_H];
-                let focus = Focus::Place(k);
-                let focused = self.focus == Some(focus);
-                let placeholder = tr(lang, "weather.searchCity");
-                ui.text_field(f, if focused { &self.place } else { "" }, placeholder, focused.then_some(&mut self.caret), 12.5);
-                if ui.clicked(f) && !focused {
-                    self.place.clear();
-                    self.focus_on(focus, String::new(), s, p);
+            Custom::Modules => self.modules_block(ui, r, s, p, lang),
+            Custom::Weather => self.city_block(ui, custom, r, s, c, p),
+            Custom::About => {
+                skin::mark(ui, [r[0], r[1] + 14.0, 92.0, 92.0]);
+                ui.label("Airybar", 26.0, 650, r[0] + 112.0, r[2] - 112.0, r[1] + 50.0, Align::Start, k.ink);
+                ui.label(&format!("v{}", env!("CARGO_PKG_VERSION")), 13.0, 400, r[0] + 112.0, r[2] - 112.0, r[1] + 75.0, Align::Start, k.muted);
+            }
+        }
+    }
+
+    /// The user's own recipes: apply one, or remove it (asked twice).
+    fn own_recipes(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) {
+        let k = self.k;
+        let apply = tr(lang, "recipes.apply");
+        let aw = button_w(ui, apply);
+        let mut top = r[1];
+        for (name, bundle) in &self.presets {
+            let deleting = self.remove_preset.as_ref() == Some(name);
+            let remove = tr(lang, if deleting { "common.delete" } else { "common.remove" });
+            let rw = button_w(ui, remove);
+            let end = r[0] + r[2];
+            ui.label(name, 13.5, 500, r[0], (r[2] - aw - rw - 28.0).max(0.0), top + 21.0, Align::Start, k.ink);
+            if k.button(ui, [end - rw - 8.0 - aw, top + 5.0, aw, FIELD_H], apply, Face::Plain) {
+                self.remove_preset = None;
+                if let Some(items) = crate::presets::apply(bundle, s) {
+                    self.preset_error = false;
+                    p.changed = true;
+                    p.cmds.push(Do::Layout(items));
+                } else {
+                    self.preset_error = true;
                 }
-                if !focused {
-                    return;
+            }
+            if k.button(ui, [end - rw, top + 5.0, rw, FIELD_H], remove, if deleting { Face::Go } else { Face::Plain }) {
+                if deleting {
+                    p.cmds.push(Do::Preset(name.clone(), None));
+                } else {
+                    self.remove_preset = Some(name.clone());
                 }
-                self.zone = Some(r);
-                let (found, error) = self.place_results(c);
-                let mut pick = None;
-                for (n, (title, sub, _)) in found.iter().take(5).enumerate() {
-                    let row = [r[0], f[1] + FIELD_H + 4.0 + n as f32 * 34.0, r[2], 32.0];
-                    if ui.row(row) {
-                        pick = Some(n);
-                    }
-                    let w = r[2] / 2.0 - 12.0;
-                    ui.label(title, 12.5, 500, ui.at(row, 10.0, w), w, row[1] + 16.0, Align::Start, t.text);
-                    ui.label(sub, 11.5, 400, ui.at(row, r[2] / 2.0, w), w, row[1] + 16.0, Align::End, t.faint);
-                }
-                if error {
-                    let y = f[1] + FIELD_H + 4.0 + found.len().min(5) as f32 * 34.0 + 11.0;
-                    let note = tr(lang, "settings.status.error");
-                    ui.label(note, 11.5, 400, r[0], r[2], y, Align::Start, t.muted);
-                }
-                if let Some(n) = pick {
-                    match found.into_iter().nth(n).map(|x| x.2) {
-                        Some(Place::City { name, lat, lon }) => {
-                            s.providers.weather_city = name;
-                            (s.providers.weather_latitude, s.providers.weather_longitude) = (lat, lon);
-                        }
-                        None => return,
+            }
+            top += 42.0;
+        }
+    }
+
+    fn modules_block(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) {
+        let k = self.k;
+        // « Turn all on » while some are off: a whole catalogue switched off by hand is a long way back.
+        let all_on = tr(lang, "modules.allOn");
+        let aw = if s.disabled_modules.is_empty() { 0.0 } else { button_w(ui, all_on) + 10.0 };
+        let focused = self.focus == Some(Focus::Modules);
+        let text = self.modules.clone();
+        if self.entry(ui, [r[0], r[1], (r[2] - aw).min(360.0), FIELD_H], &text, tr(lang, "modules.filter"), focused, tr(lang, "modules.filter")) {
+            self.focus_on(Focus::Modules, String::new(), s, p);
+        }
+        if aw > 0.0 && k.button(ui, [r[0] + r[2] - aw + 10.0, r[1], aw - 10.0, FIELD_H], all_on, Face::Plain) {
+            s.disabled_modules.clear();
+            p.changed = true;
+        }
+        let groups = self.module_groups(lang);
+        if groups.is_empty() {
+            ui.label(bi(lang, "", "No matching module"), 13.0, 400, r[0], r[2], r[1] + FIELD_H + 24.0, Align::Start, k.muted);
+        }
+        let col = (r[2] - GAP) / 2.0;
+        let mut y = r[1] + FIELD_H;
+        for (name, mods) in groups {
+            ui.label(name, 12.5, 600, r[0], r[2], y + 23.0, Align::Start, k.muted);
+            y += 34.0;
+            for (n, d) in mods.iter().enumerate() {
+                let cell = [r[0] + (n % 2) as f32 * (col + GAP), y + (n / 2) as f32 * 40.0, col, 40.0];
+                let on = !s.disabled_modules.iter().any(|m| m == d.id);
+                let cy = cell[1] + 20.0;
+                ui.label(picker::name(lang, d), 13.5, 500, cell[0], col - 58.0, cy, Align::Start, if on { k.ink } else { k.muted });
+                let id = d.id.bytes().fold(0x9e37_79b9_7f4a_7c15u64, |h, b| h.wrapping_mul(0x1000_0000_01b3) ^ b as u64);
+                if k.switch(ui, id, cell[0] + col - skin::SWITCH[0], cy, on) {
+                    if on {
+                        s.disabled_modules.push(d.id.into());
+                    } else {
+                        s.disabled_modules.retain(|m| m != d.id);
                     }
                     p.changed = true;
-                    self.place.clear();
-                    self.focus = None;
-                    self.refocused = true;
                 }
             }
+            y += mods.len().div_ceil(2) as f32 * 40.0;
+        }
+    }
+
+    /// Type a city, pick one of those found: its name and place go into the two settings below.
+    fn city_block(&mut self, ui: &mut Ui, custom: Custom, r: [f32; 4], s: &mut Settings, c: &Ctx, p: &mut Pending) {
+        let (lang, k) = (c.lang, self.k);
+        let focus = Focus::Place(custom);
+        let focused = self.focus == Some(focus);
+        let text = if focused { self.place.clone() } else { String::new() };
+        let f = [r[0], r[1], r[2], FIELD_H];
+        if self.entry(ui, f, &text, tr(lang, "weather.searchCity"), focused, tr(lang, "weather.searchCity")) {
+            self.place.clear();
+            self.focus_on(focus, String::new(), s, p);
+        }
+        if !focused {
+            return;
+        }
+        self.zone = Some(r);
+        let (found, error) = self.place_results(c);
+        let mut y = f[1] + FIELD_H + 6.0;
+        let mut pick = None;
+        for (n, (title, sub, _)) in found.iter().take(5).enumerate() {
+            let row = [r[0], y, r[2], 32.0];
+            if ui.hovered(row) {
+                ui.quad(Quad::new(row[0], row[1], row[2], row[3], k.ctl).radius(10.0));
+            }
+            let w = r[2] / 2.0 - 12.0;
+            ui.label(sub, 12.0, 400, r[0] + r[2] / 2.0, w, y + 16.0, Align::End, k.muted);
+            ui.label(title, 13.0, 500, r[0] + 11.0, w, y + 16.0, Align::Start, k.ink);
+            if ui.clicked(row) {
+                pick = Some(n);
+            }
+            y += 34.0;
+        }
+        if error {
+            ui.label(tr(lang, "settings.status.error"), 12.0, 400, r[0] + 11.0, r[2], y + 12.0, Align::Start, k.muted);
+        }
+        if let Some(Place::City { name, lat, lon }) = pick.and_then(|n| found.into_iter().nth(n)).map(|x| x.2) {
+            s.providers.weather_city = name;
+            (s.providers.weather_latitude, s.providers.weather_longitude) = (lat, lon);
+            p.changed = true;
+            self.place.clear();
+            self.focus = None;
+            self.refocused = true;
+        }
+    }
+
+    // ------------------------------------------------ over the window
+
+    /// A menu or a question is open: only it answers.
+    fn modal(&self) -> bool {
+        self.menu.is_some() || self.confirm.is_some()
+    }
+
+    /// Opened with the keyboard: the focus goes in, to its `n`-th control, and comes back when it closes.
+    fn trap(&mut self, ui: &mut Ui, n: usize) {
+        self.back = ui.input.kb_focus;
+        ui.input.kb_focus = self.back.map(|_| n);
+        ui.moving = true;
+    }
+
+    fn close_modal(&mut self, input: &mut crate::widgets::ui::Input) {
+        (self.menu, self.confirm) = (None, None);
+        input.kb_focus = self.back.take();
+    }
+
+    fn over(&mut self, ui: &mut Ui, r: [f32; 4], s: &mut Settings, p: &mut Pending, lang: Lang) {
+        ui.on_top();
+        // The window does not move under an open menu.
+        self.hot.push(r);
+        let k = self.k;
+        let sheet = [r[0] + SIDE, r[1] + EDGE, r[2] - SIDE - EDGE, r[3] - 2.0 * EDGE];
+        let mut done = false;
+        let mut card = [0.0; 4];
+        if let Some(at) = self.menu {
+            const ROW: f32 = 30.0;
+            let h = lucent_render::FONTS.len() as f32 * ROW + 10.0;
+            // Under its button, or over it near the window's foot.
+            let y = if at[1] + at[3] + 5.0 + h < sheet[1] + sheet[3] { at[1] + at[3] + 5.0 } else { (at[1] - 5.0 - h).max(sheet[1] + 6.0) };
+            card = [at[0], y, at[2], h];
+            k.float(ui, card, 13.0);
+            for (n, f) in lucent_render::FONTS.iter().enumerate() {
+                let b = [card[0] + 5.0, y + 5.0 + n as f32 * ROW, card[2] - 10.0, ROW];
+                let on = s.font == *f;
+                if ui.hovered(b) {
+                    ui.quad(Quad::new(b[0], b[1], b[2], b[3], k.ctl).radius(8.0));
+                }
+                ui.label(f, 13.0, if on { 600 } else { 400 }, b[0] + 9.0, b[2] - 36.0, b[1] + ROW / 2.0, Align::Start, k.ink);
+                if on {
+                    skin::icon(ui, "check", b[0] + b[2] - 16.0, b[1] + ROW / 2.0, 15.0, k.link);
+                }
+                ui.choice(on);
+                if ui.clicked(b) {
+                    done = true;
+                    if !on {
+                        s.font = (*f).into();
+                        p.changed = true;
+                    }
+                }
+            }
+        } else if let Some(n) = self.confirm {
+            let rc = &RECIPES[n];
+            let veil = with_alpha(k.sheet, 0.76);
+            ui.quad(Quad::new(sheet[0], sheet[1], sheet[2], sheet[3], veil).radius(16.0));
+            let w = 360.0f32.min(sheet[2] - 40.0);
+            let lines = self.wrap_text(ui, tr(lang, "recipes.confirmHint"), 13.0, w - 40.0);
+            let h = 20.0 + 22.0 + 5.0 + lines.len() as f32 * 19.0 + 16.0 + FIELD_H + 20.0;
+            card = [sheet[0] + (sheet[2] - w) / 2.0, sheet[1] + (sheet[3] - h) / 2.0, w, h];
+            k.float(ui, card, 18.0);
+            let (x, y) = (card[0] + 20.0, card[1] + 20.0);
+            ui.label(&ui_fill(lang, "recipes.confirmTitle", &[("name", &rc.name(lang))]), 15.0, 650, x, w - 40.0, y + 11.0, Align::Start, k.ink);
+            for (i, l) in lines.iter().enumerate() {
+                ui.label(l, 13.0, 400, x, w - 40.0, y + 36.5 + i as f32 * 19.0, Align::Start, k.muted);
+            }
+            let (cancel, apply) = (tr(lang, "sysmenu.cancel"), tr(lang, "recipes.apply"));
+            let (cw, aw) = (button_w(ui, cancel), button_w(ui, apply));
+            let by = card[1] + h - 20.0 - FIELD_H;
+            let end = card[0] + w - 20.0;
+            done |= k.button(ui, [end - aw - 8.0 - cw, by, cw, FIELD_H], cancel, Face::Plain);
+            if k.button(ui, [end - aw, by, aw, FIELD_H], apply, Face::Go) {
+                rc.apply(s);
+                p.changed = true;
+                p.cmds.push(Do::Layout(rc.items()));
+                done = true;
+            }
+        }
+        // A press beside it closes it (not the one that opened it: that one came the frame before).
+        done |= ui.input.press.is_some_and(|(x, y, _)| !inside(card, (x, y)));
+        if done {
+            self.close_modal(ui.input);
+            ui.moving = true;
         }
     }
 }
@@ -2329,6 +2885,184 @@ mod tests {
         for (id, ink) in [("black", 1.0), ("beige", 1.0), ("liquid-glass", 1.0), ("frost", 0.0), ("old-rose", 0.0)] {
             assert_eq!(veil(&theme::theme(id, "#0A84FF"), 0.1)[0], ink, "{id}");
         }
+    }
+
+    #[test]
+    fn the_ids_of_the_old_pages_open_where_their_settings_are_now() {
+        let page = |id| Tab::parse(id).unwrap_or_else(|| panic!("{id}"));
+        let holds = |id, key: &str| table().rows.iter().any(|r| r.tab == page(id) && matches!(r.label, Label::Key(k) if k == key));
+        for (id, key) in [
+            ("general", "settings.position"),
+            ("general", "settings.nativeTaskbar"),
+            ("appearance", "settings.glassStyle"),
+            ("gaming", "settings.gameMode"),
+            ("jeu", "settings.ecoMode"),
+            ("widgets", "settings.lockWidgets"),
+            ("modules", "modules.title"),
+            ("advanced", "settings.storage"),
+        ] {
+            assert!(holds(id, key), "{id} no longer shows {key}");
+        }
+        assert_eq!((page("about"), page("report")), (Tab::About, Tab::About));
+        for (id, tab) in [("dock", Tab::Dock), ("system", Tab::General), ("keys", Tab::Keys), ("performance", Tab::Performance)] {
+            assert_eq!(page(id), tab);
+        }
+        assert_eq!(Tab::parse("nope"), None);
+    }
+
+    #[test]
+    fn every_setting_of_the_old_window_is_still_there() {
+        let tb = table();
+        for key in "position visibility autoHideStyle desktopDoubleClickIcons dockSnap appAttentionFlash attentionStyle desktopOnly windowOverlap barStyle adaptiveKeepStretched \
+                    autoBalanceSearch adaptiveSplitStretch dockOffset windowGap dockHeight dockExtraHeight allMonitors glassAllMonitors hideFullscreen hideMaximized keepOtherScreens \
+                    appPreviewControls nativeTaskbar language dateFormat timeFormat showSeconds launchAtLogin winKeyMenu winKeySearch altTab altTabHover adminKeys searchHotkey \
+                    winKeyOpensSearch glassStyle surface dayNight oldThemes legacy font frost dockRadius refraction glassTint accent accentWindows barText size iconMagnify iconMagnifyInPlace \
+                    dimMinimized minimizedOpacity barOutline screenshotDock gameMode ecoMode addWidgets lockWidgets lockBarSize appsScope appsMax volumeStep cityLabel latLon units \
+                    toggleHotspot toggleFocus toggleMic toggleSaver toggleDark pomodoroMinutes gpuMode gpuActive setupGuide dnd pollMinutes storage glassCapture restoreNow restoreQuit"
+            .split_whitespace()
+        {
+            assert!(tb.rows.iter().any(|r| matches!(r.label, Label::Key(k) if k.strip_prefix("settings.") == Some(key))), "{key} is gone");
+        }
+        for key in ["sysmenu.bulge", "sysmenu.clear", "sysmenu.captureVisible", "frame.fit", "weather.searchCity", "modules.title", "recipes.saveCurrent"] {
+            assert!(tb.rows.iter().any(|r| matches!(r.label, Label::Key(k) if k == key)), "{key} is gone");
+        }
+        let cmds: Vec<Cmd> = tb.rows.iter().filter_map(|r| if let Ctl::Actions(a) = r.ctl { Some(a.iter().map(|x| x.1)) } else { None }).flatten().collect();
+        for c in [Cmd::Picker, Cmd::Wizard, Cmd::Restore, Cmd::Quit, Cmd::ExportLayout, Cmd::ImportLayout, Cmd::StartImage, Cmd::UseWindowsLogo, Cmd::ResetStartImage] {
+            assert!(cmds.contains(&c), "{c:?} is gone");
+        }
+        // The day's, the night's and the plain theme are picked in one place, which offers every one of them.
+        assert!((0..THEMES.len()).all(|i| !THEMES[i + 1..].contains(&THEMES[i])) && THEMES.len() == 13 && OLD_THEMES.len() == 9);
+    }
+
+    /// The window as the app draws it: `events` before each frame, the last frame's controls.
+    fn frames(st: &mut State, s: &mut Settings, lang: Lang, input: &mut crate::widgets::ui::Input, w: f32) -> (Vec<crate::widgets::ui::A11y>, bool) {
+        let data = Data::default();
+        let mut p = Pending::default();
+        st.k = skin::skin(look_dark(s), &s.accent);
+        let nodes = crate::widgets::ui::pointer::with_ui(input, lang, |ui| {
+            st.paint(ui, [0.0, 0.0, w, 680.0], s, &data, &mut p, lang);
+            ui.input.kb_total = ui.kb_count();
+            ui.take_a11y()
+        });
+        (nodes, p.changed)
+    }
+
+    fn click(input: &mut crate::widgets::ui::Input, at: [f32; 4]) {
+        let p = (at[0] + at[2] / 2.0, at[1] + at[3] / 2.0);
+        input.pointer_down(crate::dock::Button::Left, p);
+        input.pointer_up(crate::dock::Button::Left, p);
+    }
+
+    #[test]
+    fn every_page_draws_and_names_its_controls() {
+        use accesskit::Role;
+        for lang in [Lang::En, Lang::Zh] {
+            for w in [1000.0, 640.0] {
+                for tab in NAV.into_iter().flatten() {
+                    // Every row that can show does.
+                    let mut s = Settings { adaptive_bar: true, app_attention_flash: true, bars_per_screen: true, auto_theme: "windows".into(), tray_flyout_follow_bar: false, ..Settings::default() };
+                    let mut st = State::new(*tab, 0);
+                    (st.screens, st.old_open) = (2, true);
+                    let mut input = Default::default();
+                    frames(&mut st, &mut s, lang, &mut input, w);
+                    let (nodes, changed) = frames(&mut st, &mut s, lang, &mut input, w);
+                    assert!(!changed, "{tab:?} changes a setting by being looked at");
+                    let stops: Vec<_> = nodes.iter().filter(|n| n.stop.is_some()).collect();
+                    assert!(stops.len() > 14, "{tab:?}: {}", stops.len());
+                    assert!(stops.iter().all(|n| !n.name.is_empty()), "{tab:?} has a control without a name");
+                    // A switch is called what its row is, not the end of its hint.
+                    let titles: Vec<String> = table().rows.iter().map(|r| r.label.text(lang)).chain(picker::CATALOG.iter().map(|d| picker::name(lang, d).to_string())).collect();
+                    for n in stops.iter().filter(|n| matches!(n.role, Role::Switch | Role::Slider | Role::TextInput)) {
+                        assert!(titles.contains(&n.name) || [tr(lang, "settings.search"), tr(lang, "modules.filter"), tr(lang, "recipes.nameField")].contains(&n.name.as_str()), "{tab:?}: « {} »", n.name);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_look_is_picked_at_the_foot_of_the_sidebar() {
+        let mut s = Settings { theme: "cobalt".into(), ..Settings::default() };
+        let mut st = State::new(Tab::About, 0);
+        let mut input = Default::default();
+        for (name, look, dark) in [("Dark", "dark", true), ("Light", "light", false), ("Follow Windows", "auto", false)] {
+            let (nodes, _) = frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+            click(&mut input, nodes.iter().find(|n| n.stop.is_some() && n.name == name).expect(name).rect);
+            assert!(frames(&mut st, &mut s, Lang::En, &mut input, 1000.0).1);
+            assert_eq!((s.settings_look.as_str(), s.theme.as_str()), (look, "cobalt"), "the bar's theme is its own");
+            assert!(look == "auto" || look_dark(&s) == dark);
+        }
+    }
+
+    #[test]
+    fn a_theme_goes_to_the_part_of_the_day_being_edited() {
+        let mut s = Settings { auto_theme: "sun".into(), theme: "frost".into(), day_theme: "frost".into(), night_theme: "black".into(), ..Settings::default() };
+        let mut st = State::new(Tab::Appearance, 0);
+        st.night = Some(true);
+        assert_eq!(st.theme_now(&s), "black");
+        st.set_theme(&mut s, "cobalt");
+        assert_eq!((s.theme.as_str(), s.day_theme.as_str(), s.night_theme.as_str()), ("frost", "frost", "cobalt"));
+        // A glass style comes with its theme, for the same part of the day.
+        st.set_style(&mut s, "smoked");
+        assert_eq!((s.theme.as_str(), s.night_theme.as_str(), s.glass_tint.as_str(), st.style_now(&s)), ("frost", "matte-glass", "smoke", Some("smoked")));
+        // One theme for day and night, or one screen's own bar: the bar's theme.
+        st.target = 1;
+        st.set_theme(&mut s, "rose");
+        assert_eq!((s.theme.as_str(), s.day_theme.as_str(), st.theme_now(&s)), ("rose", "frost", "rose"));
+        (st.target, s.auto_theme) = (0, "off".into());
+        st.set_theme(&mut s, "teal");
+        assert_eq!((s.theme.as_str(), s.day_theme.as_str()), ("teal", "frost"));
+    }
+
+    #[test]
+    fn a_setting_scrolled_under_the_title_is_not_clicked_through_it() {
+        let mut s = Settings::default();
+        let mut st = State::new(Tab::Dock, 0);
+        let mut input = crate::widgets::ui::Input::default();
+        let before = serde_json::to_string(&s).unwrap();
+        frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+        for off in (0..700).step_by(20) {
+            input.scroll.insert(PANE, off as f32);
+            input.anim.clear();
+            frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+            // The switches' column, on the empty part of the title.
+            click(&mut input, [940.0, 66.0, 2.0, 2.0]);
+            frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+        }
+        assert_eq!(serde_json::to_string(&s).unwrap(), before);
+    }
+
+    #[test]
+    fn the_font_menu_keeps_the_rest_of_the_window_still_and_gives_the_keyboard_back() {
+        let mut s = Settings::default();
+        let mut st = State::new(Tab::Appearance, 0);
+        let mut input = crate::widgets::ui::Input::default();
+        let (nodes, _) = frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+        let font = nodes.iter().find(|n| n.stop.is_some() && n.name.starts_with("Font, ")).expect("the font button").stop;
+        (input.kb_focus, input.kb_activate) = (font, true);
+        frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+        assert!(st.modal());
+        let (nodes, _) = frames(&mut st, &mut s, Lang::En, &mut input, 1000.0);
+        let names: Vec<_> = nodes.iter().filter(|n| n.stop.is_some()).map(|n| n.name.as_str()).collect();
+        assert_eq!(names, lucent_render::FONTS, "only the menu has the keyboard");
+        assert_eq!(input.kb_focus, Some(0));
+        (input.kb_focus, input.kb_activate) = (Some(1), true);
+        assert!(frames(&mut st, &mut s, Lang::En, &mut input, 1000.0).1);
+        assert_eq!((s.font.as_str(), st.modal(), input.kb_focus), ("Segoe UI", false, font));
+    }
+
+    #[test]
+    fn search_finds_themes_modules_and_what_the_old_names_were() {
+        let first = |q| search(Lang::Zh, q).first().map(|&i| table().rows[i].label.text(Lang::Zh));
+        assert_eq!(first("霜色").as_deref(), Some("表面"));
+        let themes = |q| search(Lang::Zh, q).iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Custom(Custom::Themes)));
+        assert!(themes("夜间主题") && themes("日间主题"));
+        assert_eq!(first("wifi").as_deref(), Some("Wi-Fi"));
+        let mut st = State::new(Tab::Appearance, 0);
+        st.query = "世界时钟".into();
+        let i = *search(Lang::Zh, &st.query).iter().find(|&&i| matches!(table().rows[i].ctl, Ctl::Custom(Custom::Modules))).expect("a module by its name");
+        st.go(i, Lang::Zh);
+        assert_eq!((st.tab, st.modules.as_str(), st.query.as_str()), (Tab::Modules, "世界时钟", ""));
     }
 
     #[test]
@@ -2391,11 +3125,11 @@ mod tests {
                 assert!(has(h), "hint {h}");
             }
             match row.ctl {
-                Ctl::Seg { values, name, dot, .. } => {
+                Ctl::Seg { values, name, .. } => {
                     for v in values {
                         let n = name(Lang::En, v);
-                        // Numbers, swatches and font names may show as they are; words must come from the dictionaries.
-                        let plain = lucent_render::FONTS.contains(v) || v.chars().all(|ch| ch.is_ascii_digit()) || dot.is_some() && n.is_empty();
+                        // Numbers may show as they are; words must come from the dictionaries.
+                        let plain = v.chars().all(|ch| ch.is_ascii_digit());
                         assert!(plain || (n != *v && !n.is_empty()), "choice {v} has no text ({n})");
                     }
                 }
@@ -2406,16 +3140,24 @@ mod tests {
         }
         // Raw text is the same in every language: names only (French settings showed up in all of them).
         let names: Vec<&str> = vec!["Airybar", "Wi-Fi", "Bluetooth"];
-        for l in tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)) {
+        let all: Vec<Label> = tb.secs.iter().map(|s| s.title).chain(tb.rows.iter().map(|r| r.label)).collect();
+        for l in &all {
             if let Label::Raw(text) = l {
-                assert!(names.contains(&text), "« {text} » is not translated");
+                assert!(names.contains(text), "« {text} » is not translated");
             }
         }
-        for k in ["settings.title", "settings.search", "settings.noMatch", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "weather.searchCity"] {
+        let keys = tb.rows.iter().filter_map(|r| if let Ctl::Keys(k) = r.ctl { Some(k) } else { None }).flatten();
+        let buttons = tb.rows.iter().filter_map(|r| if let Ctl::Actions(a) = r.ctl { Some(a) } else { None }).flatten().map(|(l, _)| l);
+        for l in all.iter().chain(keys).chain(buttons) {
+            if let Label::En(en) = l {
+                assert_ne!(bi(Lang::Zh, "", en), *en, "« {en} » has no Chinese");
+            }
+        }
+        for k in ["settings.title", "settings.search", "modules.filter", "recipes.apply", "recipes.confirmTitle", "recipes.confirmHint", "sysmenu.cancel", "weather.searchCity"] {
             assert!(has(k), "{k}");
         }
-        for (g, _) in NAV {
-            assert!(has(g), "{g}");
+        for tab in NAV.into_iter().flatten() {
+            assert!(tab_label(Lang::En, *tab).is_ascii() && !tab_label(Lang::Zh, *tab).is_ascii(), "{tab:?}");
         }
         for r in &RECIPES {
             assert!(has(&format!("recipes.{}.name", r.id)) && has(&format!("recipes.{}.desc", r.id)), "recipe {}", r.id);
@@ -2425,10 +3167,8 @@ mod tests {
     #[test]
     fn every_tab_has_rows() {
         let tb = table();
-        for (_, items) in NAV {
-            for tab in items.iter() {
-                assert!(tb.rows.iter().any(|r| r.tab == *tab), "{tab:?} is empty");
-            }
+        for tab in NAV.into_iter().flatten() {
+            assert!(tb.rows.iter().any(|r| r.tab == *tab), "{tab:?} is empty");
         }
         for r in &tb.rows {
             assert_eq!(tb.secs[r.sec].tab, r.tab, "a section spans two tabs");
@@ -2552,7 +3292,7 @@ mod tests {
     fn number_fields_ignore_what_is_not_a_number() {
         let tb = table();
         let poll = tb.rows.iter().find(|r| matches!(r.label, Label::Key("settings.pollMinutes"))).expect("poll row");
-        let Ctl::Text(f) = poll.ctl else { panic!("poll is a field") };
+        let Ctl::Text(f, _) = poll.ctl else { panic!("poll is a field") };
         let mut s = Settings::default();
         (f.set)(&mut s, "abc");
         assert_eq!(s.providers.poll_minutes, Settings::default().providers.poll_minutes);

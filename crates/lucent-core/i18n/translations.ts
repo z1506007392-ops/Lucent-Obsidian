@@ -185,6 +185,7 @@ const en = {
 
   // ------------------------------------------------------------ widget catalog
 
+  "category.All": "All",
   "category.Apps": "Apps",
 
   "category.Productivity": "Productivity",
@@ -451,7 +452,7 @@ const en = {
 
   "settings.pollMinutes": "Refresh providers every (minutes)",
   "settings.storage": "Storage",
-  "settings.storageHint": "Layout, notes, todos, screen time and encrypted keys",
+  "settings.storageHint": "Layout, notes, todos and encrypted keys",
   "settings.glassCapture": "Liquid glass backdrop",
   "settings.glassCaptureHint": "Backdrop source and status",
   "settings.safety": "Safety",
@@ -572,7 +573,7 @@ const en = {
   "settings.appsMax.all": "All",
 
   "recipes.title": "Recipes",
-  "recipes.desc": "A recipe is a dock layout and look in one file. Apply a starter or share yours.",
+  "recipes.desc": "A recipe keeps a dock's layout and look. Apply a starter, or save your own.",
   "recipes.apply": "Apply",
   "recipes.confirmTitle": "Apply « {name} »?",
   "recipes.confirmHint": "Your current widgets and look are replaced. Export them first to keep a copy.",

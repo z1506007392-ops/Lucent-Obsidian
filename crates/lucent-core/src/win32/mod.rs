@@ -52,11 +52,17 @@ pub fn request_trim(delay: std::time::Duration) {
     }
 }
 
-/// Why lucent is exiting, appended to `%APPDATA%\lucent\exit.log` (local only, capped at 64 KB):
+/// Where the taskbar's original state and exit.log are kept, whichever process of the app writes them. Up to 1.0.1 it was
+/// the former `%APPDATA%\lucent` (`storage::leftovers`).
+pub(crate) fn state_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("airybar"))
+}
+
+/// Why lucent is exiting, appended to `%APPDATA%\airybar\exit.log` (local only, capped at 64 KB):
 /// a dock that disappears can then be told apart from a crash, a quit command or a session end.
 pub fn exit_log(reason: &str) {
     use std::io::Write;
-    let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("lucent")) else { return };
+    let Some(dir) = state_dir() else { return };
     // A fresh install has no folder yet: the first stop must still be written down.
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("exit.log");

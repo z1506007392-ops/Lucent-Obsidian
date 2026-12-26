@@ -108,7 +108,17 @@ impl Painter {
         }
     }
 
+    /// Whether what spans `y0..y1` (CSS px) is above or below the clip: a scrolled list paints all its rows, and those out
+    /// of view cost nothing (no quad, no string to shape and keep).
+    fn out_of_view(&self, y0: f32, y1: f32) -> bool {
+        self.clip.is_some_and(|c| y1 < c[1] || y0 > c[1] + c[3])
+    }
+
     pub fn quad(&mut self, mut q: Quad) {
+        let pad = 2.0 * q.shape[2] + 2.0;
+        if self.out_of_view(q.rect[1] - pad, q.rect[1] + q.rect[3] + pad) {
+            return;
+        }
         let s = self.s;
         q.rect = q.rect.map(|v| v * s);
         q.shape[0] *= s;
@@ -141,10 +151,11 @@ impl Painter {
         w / self.s
     }
 
-    /// `text` in the box `[x, w]` centred on `cy`, aligned, shortened with « … » when it does not fit. Returns its width.
+    /// `text` in the box `[x, w]` centred on `cy`, aligned, shortened with « … » when it does not fit. Returns its width
+    /// (0 for a line out of view, which is not measured).
     #[allow(clippy::too_many_arguments)]
     pub fn label(&mut self, m: &mut dyn Measure, text: &str, size: f32, weight: u16, x: f32, w: f32, cy: f32, align: Align, color: Rgba) -> f32 {
-        if w <= 1.0 || text.is_empty() {
+        if w <= 1.0 || text.is_empty() || self.out_of_view(cy - size * 2.0, cy + size * 2.0) {
             return 0.0;
         }
         let style = self.style(size, weight, false);
@@ -232,11 +243,15 @@ mod tests {
     fn clips_nest_and_reach_quads() {
         let mut p = Painter::new(2.0, (100.0, 50.0));
         p.clipped([10.0, 10.0, 50.0, 20.0], |p| {
-            p.clipped([0.0, 0.0, 30.0, 100.0], |p| p.quad(Quad::new(0.0, 0.0, 5.0, 5.0, [1.0; 4])));
+            p.clipped([0.0, 0.0, 30.0, 100.0], |p| {
+                p.quad(Quad::new(0.0, 8.0, 5.0, 5.0, [1.0; 4]));
+                // Wholly above the clip: not kept.
+                p.quad(Quad::new(0.0, 0.0, 5.0, 5.0, [1.0; 4]));
+            });
         });
         p.quad(Quad::new(0.0, 0.0, 5.0, 5.0, [1.0; 4]));
         assert_eq!(p.quads[0].clip, [20.0, 20.0, 60.0, 60.0]);
         assert_eq!(p.quads[1].clip, lucent_render::NO_CLIP);
-        assert_eq!(p.quads[0].rect, [0.0, 0.0, 10.0, 10.0]);
+        assert_eq!((p.quads[0].rect, p.quads.len()), ([0.0, 16.0, 10.0, 10.0], 2));
     }
 }

@@ -102,7 +102,7 @@ fn desc(lang: Lang, d: &Def) -> &'static str {
     ui_dyn(lang, &format!("widget.{}.desc", d.id)).unwrap_or(d.desc)
 }
 
-fn category(lang: Lang, c: &str) -> &'static str {
+pub fn category(lang: Lang, c: &str) -> &'static str {
     ui_dyn(lang, &format!("category.{c}")).unwrap_or("")
 }
 
@@ -186,13 +186,16 @@ impl Picker {
             self.panel.moved((p.x, p.y));
             return;
         }
+        if self.panel.dragged(event, key.as_ref()) {
+            return;
+        }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = event {
             // The window that kept the keys beeps at every letter typed in the search.
             if !crate::overlay::has_keyboard(self.panel.hwnd) {
                 crate::overlay::take_foreground(self.panel.hwnd);
             }
             if inside(self.grip, self.panel.input.cursor) {
-                let _ = self.panel.window.drag_window();
+                self.panel.start_drag();
                 return;
             }
         }
@@ -541,7 +544,7 @@ fn rgb(r: u8, g: u8, b: u8) -> Rgba {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }
 
-/// The sidebar icons (`assets/picker/<id>.png`, cut from the user's render by scripts/gen_settings_icons.py), by
+/// The sidebar icons (`assets/picker/<id>.png`, cut from the user's render by scripts/gen_picker_icons.py), by
 /// icon-array key.
 const ICONS: [(&str, &[u8]); 6] = [
     ("picker:all", include_bytes!("../assets/picker/all.png")),
@@ -620,6 +623,7 @@ mod tests {
     fn every_widget_and_category_is_translated() {
         let langs = [Lang::En, Lang::Zh];
         for l in langs {
+            assert!(!category(l, "All").is_empty(), "the sidebar's first row has no name in {}", l.code());
             for d in CATALOG.iter().filter(|d| d.id != "folder") {
                 for k in [format!("widget.{}.name", d.id), format!("widget.{}.desc", d.id), format!("category.{}", d.category)] {
                     assert!(lucent_core::i18n::ui_dyn(l, &k).is_some_and(|v| !v.is_empty()), "{k} in {}", l.code());

@@ -11,7 +11,8 @@
 ; restores the Windows taskbar first, then waits for it, its guardian and its Win key helper to end.
 ;
 ; Airybar replaces Lucent Obsidian (this app's former name), Lucent 2.x and WinGloss / WinGlass: once the new exe is in
-; place the old app is uninstalled. Its %APPDATA% folder stays, and the first start copies the settings from it.
+; place the old app is uninstalled, and a copy of Airybar in another folder is removed. What a former version kept in the
+; user's folders is the app's to remove (storage/leftovers.rs): its first start takes the settings over before.
 
 !ifndef VERSION
   !error "pass /DVERSION=x.y.z"
@@ -95,26 +96,88 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
-; Uninstall a per-user former version: KEY is its name in the registry, OLD its name in the menus.
-!macro RETIRE KEY OLD
+; $R9: where the app under uninstall key KEY is, without the quotes and the last backslash some installers write.
+!macro WHERE KEY
   ReadRegStr $R9 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${KEY}" "InstallLocation"
   StrCpy $R8 $R9 1
   ${If} $R8 == "$\""
     StrCpy $R9 $R9 -1 1
   ${EndIf}
-  ${If} ${FileExists} "$DESKTOP\${OLD}.lnk"
-    StrCpy $DesktopLnk 1
+  StrCpy $R8 $R9 1 -1
+  ${If} $R8 == "\"
+    StrCpy $R9 $R9 -1
   ${EndIf}
+!macroend
+
+; The graphics card Windows gives $R9\EXE (dxgi_capture.rs asked for it, or the user chose) goes to the new exe.
+!macro MOVEGPU EXE
+  ReadRegStr $R7 HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$R9\${EXE}"
+  ${If} $R7 != ""
+    DeleteRegValue HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$R9\${EXE}"
+    ReadRegStr $R8 HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${BIN}"
+    ${If} $R8 == ""
+      WriteRegStr HKCU "Software\Microsoft\DirectX\UserGpuPreferences" "$INSTDIR\${BIN}" "$R7"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Uninstall a per-user former version: KEY is its name in the registry, OLD its name in the menus, EXE its program.
+!macro RETIRE KEY OLD EXE
+  !insertmacro WHERE "${KEY}"
   ${If} $R9 != ""
-  ${AndIf} $R9 != $INSTDIR
-  ${AndIf} ${FileExists} "$R9\uninstall.exe"
-    ; _?= makes it run in place, so ExecWait really waits; it then cannot delete itself.
-    ExecWait '"$R9\uninstall.exe" /S _?=$R9'
-    Delete "$R9\uninstall.exe"
-    RMDir "$R9"
+    ${If} ${FileExists} "$DESKTOP\${OLD}.lnk"
+      StrCpy $DesktopLnk 1
+    ${EndIf}
+    ${If} $R9 != $INSTDIR
+    ${AndIf} ${FileExists} "$R9\uninstall.exe"
+      ; _?= makes it run in place, so ExecWait really waits; it then cannot delete itself.
+      ExecWait '"$R9\uninstall.exe" /S _?=$R9'
+      Delete "$R9\uninstall.exe"
+    ${EndIf}
+    ; What is left when it was in this same folder, or its uninstaller was gone.
+    Delete "$R9\${EXE}"
+    ${If} $R9 != $INSTDIR
+      RMDir "$R9"
+    ${EndIf}
+    Delete "$SMPROGRAMS\${OLD}.lnk"
+    Delete "$DESKTOP\${OLD}.lnk"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${KEY}"
+    !insertmacro MOVEGPU "${EXE}"
   ${EndIf}
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${KEY}"
+  ; Task Manager's choice for « LucentObsidian » is the app's to carry over (keep_startup_choice).
+  !if "${KEY}" != "LucentObsidian"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${KEY}"
+  !endif
 !macroend
+
+; Airybar itself, installed in another folder before. Called before the new one is written to the registry.
+Function RetireOtherFolder
+  !insertmacro WHERE "Airybar"
+  ${If} $R9 == ""
+  ${OrIf} $R9 == $INSTDIR
+    Return
+  ${EndIf}
+  ; The same folder can have two names (a short one, a link): a file made here must not show up there.
+  FileOpen $0 "$INSTDIR\airybar.here" w
+  FileClose $0
+  ${If} ${FileExists} "$INSTDIR\airybar.here"
+  ${AndIfNot} ${FileExists} "$R9\airybar.here"
+    Delete "$R9\${BIN}"
+    Delete "$R9\uninstall.exe"
+    RMDir "$R9"
+    !insertmacro MOVEGPU "${BIN}"
+    ; What started the old copy starts this one, also if the app is not opened now.
+    ReadRegStr $R7 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Airybar"
+    ${If} $R7 != ""
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Airybar" "$\"$INSTDIR\${BIN}$\""
+    ${EndIf}
+    ${If} ${FileExists} "$DESKTOP\${NAME}.lnk"
+      StrCpy $DesktopLnk 1
+    ${EndIf}
+  ${EndIf}
+  Delete "$INSTDIR\airybar.here"
+FunctionEnd
 
 ; The same for the .msi edition, installed for the whole PC: Windows asks for admin rights. Refused, it stays installed
 ; but no longer starts with the session.
@@ -138,6 +201,8 @@ Function RetireMsi
         ${OrIf} $R3 == "WinGloss"
         ${OrIf} $R3 == "WinGlass"
           ExecWait 'msiexec.exe /x $R2 /passive /norestart'
+          DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "$R3"
+          DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "$R3"
         ${EndIf}
       ${EndIf}
       ClearErrors
@@ -180,20 +245,39 @@ Section "Install"
   StrCpy $DesktopLnk 0
   ; Starting with Windows goes on under the new name even if the app is not opened now. The app itself keeps this entry
   ; up to date from its settings.
-  ReadRegStr $R7 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentObsidian"
-  !insertmacro RETIRE "LucentObsidian" "Lucent Obsidian"
-  ; What is left of it when it was in this same folder, or its uninstaller was gone.
+  ReadRegStr $R6 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentObsidian"
+  ${If} ${FileExists} "$DESKTOP\Lucent Obsidian.lnk"
+    StrCpy $DesktopLnk 1
+  ${EndIf}
+  !insertmacro RETIRE "LucentObsidian" "Lucent Obsidian" "lucent-obsidian.exe"
+  ; Those of a former version whose entry was gone already; the name is only ever ours.
   Delete "$INSTDIR\lucent-obsidian.exe"
   Delete "$SMPROGRAMS\Lucent Obsidian.lnk"
   Delete "$DESKTOP\Lucent Obsidian.lnk"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LucentObsidian"
-  ${If} $R7 != ""
+  ${If} $R6 != ""
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Airybar" "$\"$INSTDIR\${BIN}$\""
   ${EndIf}
-  !insertmacro RETIRE "Lucent" "Lucent"
-  !insertmacro RETIRE "WinGloss" "WinGloss"
-  !insertmacro RETIRE "WinGlass" "WinGlass"
+  ; The name alone could be somebody else's « Lucent ».
+  ReadRegStr $R5 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lucent" "Publisher"
+  ${If} $R5 == "ayoubyone"
+    !insertmacro RETIRE "Lucent" "Lucent" "lucent.exe"
+  ${EndIf}
+  !insertmacro RETIRE "WinGloss" "WinGloss" "wingloss.exe"
+  !insertmacro RETIRE "WinGlass" "WinGlass" "winglass.exe"
   Call RetireMsi
+  Call RetireOtherFolder
+  ; Lucent 2.x's installer kept its folder here. The .msi edition has « InstallDir » in it, and takes the key along itself.
+  ReadRegStr $R5 HKCU "Software\ayoubyone\Lucent" "InstallDir"
+  ${If} $R5 == ""
+    DeleteRegKey HKCU "Software\ayoubyone\Lucent"
+    DeleteRegKey /ifempty HKCU "Software\ayoubyone"
+  ${EndIf}
+  ; The names Windows showed on their notifications.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.ayoubyone.lucent-obsidian"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\com.ayoubyone.lucent"
+  ; An early name of the native app, never installed under it.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LucentOptimized"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "LucentOptimized"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ; Airybar replaces the taskbar by default: the shortcut starts it with --hide-taskbar (taken only once the dock is
@@ -214,6 +298,13 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" $0
+
+  ; The administrator key helper of the former name (Settings > General) is in Program Files: the new one replaces it.
+  ; Windows asks for admin rights; never in a silent run, where the app offers it later.
+  ${IfNot} ${Silent}
+  ${AndIf} ${FileExists} "$PROGRAMFILES64\Lucent Obsidian Keys\*.*"
+    ExecShellWait "runas" "$INSTDIR\${BIN}" "--lucent-admin-keys on"
+  ${EndIf}
 
   ${If} $Relaunch = 1
     Exec '"$INSTDIR\${BIN}" --hide-taskbar'

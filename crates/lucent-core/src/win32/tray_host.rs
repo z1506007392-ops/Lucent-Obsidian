@@ -26,7 +26,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    FindWindowW, GetCursorPos, GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
+    FindWindowW, GetCursorPos, GetMessageW, GetPropW, RemovePropW, SetPropW, GetWindowRect, HICON, HWND_TOPMOST, InSendMessage, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW,
     RegisterClassW, RegisterWindowMessageW, SC_TASKLIST, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SendMessageTimeoutW, SendNotifyMessageW,
     SetTimer, SetWindowPos, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND, WM_TIMER, WM_USER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -74,6 +74,11 @@ pub struct LiveIcon {
     pub repainted: bool,
     pub hidden: bool,
     pub clickable: bool,
+    /// The process that added the icon: its clicks, menu and Quit go there.
+    pub pid: u32,
+    /// Known only from a change, never added in front of the host: asking the app again gives its callback. An icon
+    /// the app did add is never asked again, since some apps answer with a second, identical icon.
+    pub needs_ask: bool,
 }
 
 /// The `WM_COPYDATA` payload: magic, NIM_* message, then NOTIFYICONDATAW with 32-bit handles (same layout for 32 and
@@ -123,6 +128,8 @@ struct Live {
     png: Option<String>,
     repainted: bool,
     changed: Instant,
+    /// The app sent `NIM_ADD` for it, not only changes.
+    added: bool,
 }
 
 impl Live {
@@ -179,7 +186,13 @@ fn record(n: &Notify) {
             let icon = HICON(h as usize as *mut c_void);
             apps_enum::resource_icon_key(icon).or_else(|| Some(format!("data:image/png;base64,{}", STANDARD.encode(apps_enum::native_icon_png(icon)?))))
         });
-    let known = LIVE.lock().iter().any(|l| l.is(n));
+    let current = LIVE.lock().iter().find(|l| l.is(n)).map(|l| (l.hwnd, l.pid));
+    let known = current.is_some();
+    // An icon added again by GUID from another process's window: that process owns it now (clicks, Quit).
+    let moved = current.filter(|(hwnd, _)| n.hwnd != 0 && *hwnd != n.hwnd as isize).and_then(|(_, pid)| {
+        let now = apps_enum::window_pid(HWND(n.hwnd as usize as *mut c_void));
+        (now != 0 && now != pid).then(|| super::tray_icons::exe_of(now).map(|exe| (now, exe))).flatten()
+    });
     // Looked up outside the lock: a new icon only.
     let owner = if known {
         None
@@ -208,6 +221,7 @@ fn record(n: &Notify) {
                 png: None,
                 repainted: false,
                 changed: Instant::now(),
+                added: false,
             });
         }
         let Some(l) = live.iter_mut().find(|l| l.is(n)) else { return };
@@ -215,12 +229,17 @@ fn record(n: &Notify) {
         if n.hwnd != 0 {
             l.hwnd = n.hwnd as isize;
         }
+        if let Some((pid, exe)) = moved {
+            l.pid = pid;
+            l.exe = exe;
+        }
         if let Some(callback) = n.callback {
             l.callback = callback;
         }
         if n.message == NIM_SETVERSION {
             l.version = n.version;
         }
+        l.added |= n.message == NIM_ADD;
         if let Some(hidden) = n.hidden {
             l.hidden = hidden;
         }
@@ -244,7 +263,9 @@ fn record(n: &Notify) {
 /// Snapshot all active notification icons registered through the tray host window.
 pub fn live_icons() -> Vec<LiveIcon> {
     let live = LIVE.lock();
+    // An app that just ended (Quit) is gone from the list now, not at the next tick.
     live.iter()
+        .filter(|l| unsafe { IsWindow(Some(HWND(l.hwnd as *mut c_void))) }.as_bool())
         .map(|l| LiveIcon {
             id: l.id.clone(),
             exe: l.exe.clone(),
@@ -253,6 +274,8 @@ pub fn live_icons() -> Vec<LiveIcon> {
             repainted: l.repainted,
             hidden: l.hidden,
             clickable: l.callback != 0,
+            pid: l.pid,
+            needs_ask: l.callback == 0 && !l.added,
         })
         .collect()
 }
@@ -522,11 +545,33 @@ fn create_host(real: HWND) {
                 // Lucent running as administrator still hears ordinary apps.
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
             }
+            share_taskband(hwnd, real);
             HOST.store(hwnd.0 as isize, Ordering::SeqCst);
             raise(hwnd, real);
             ask_for_icons(real);
         }
         Err(err) => eprintln!("[airybar] could not create the tray host: {err}"),
+    }
+}
+
+/// What `ITaskbarList::HrInit` reads off the first `Shell_TrayWnd`: the window of Explorer's taskbar buttons, which
+/// every app's taskbar calls (tabs, progress, overlay icons, thumbnail buttons) then go to straight. Without it on our
+/// window, HrInit failed with E_NOTIMPL for every app while Airybar ran, and WinUI 3 apps (Muse) crashed at start.
+const TASKBAND: windows::core::PCWSTR = w!("TaskbandHWND");
+
+/// Give `host` the same `TaskbandHWND` as Explorer's taskbar `real` (a new one after Explorer restarts, none while
+/// it has none).
+pub(crate) fn share_taskband(host: HWND, real: HWND) {
+    unsafe {
+        let band = GetPropW(real, TASKBAND);
+        if GetPropW(host, TASKBAND) == band {
+            return;
+        }
+        if band.is_invalid() {
+            let _ = RemovePropW(host, TASKBAND);
+        } else {
+            let _ = SetPropW(host, TASKBAND, Some(band));
+        }
     }
 }
 
@@ -593,6 +638,7 @@ fn tick() {
             if BYPASS.load(Ordering::SeqCst) == 0 && !super::dock::gaming() && unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok() != Some(host) {
                 raise(host, real);
             }
+            share_taskband(host, real);
             // Apps that died without removing their icon.
             let gone: Vec<String> = {
                 let mut live = LIVE.lock();
@@ -607,6 +653,7 @@ fn tick() {
         }
         None if alive => {
             unsafe {
+                let _ = RemovePropW(host, TASKBAND);
                 let _ = DestroyWindow(host);
             }
             HOST.store(0, Ordering::SeqCst);
@@ -716,12 +763,88 @@ mod tests {
             png: None,
             repainted: false,
             changed: Instant::now(),
+            added: true,
         };
         assert_eq!(first.id, "live:app.exe:1", "no window handle, no version folder");
         let live = [first];
         assert_eq!(icon_id(app, 2, None, &live), "live:app.exe:2", "its second icon");
         assert_eq!(icon_id(app, 1, None, &live), "live:app.exe:1:2", "a second copy of the app");
         assert_eq!(icon_id(app, 1, Some([0xAB; 16]), &live), format!("live:guid:{}", "ab".repeat(16)));
+    }
+
+    /// Apps reach the taskbar through `ITaskbarList`, which takes the window of its buttons off the first
+    /// `Shell_TrayWnd`: ours, while Airybar runs. Explorer's own taskbar here when the runner has one, else a stand-in
+    /// with a stand-in button window, as Explorer's.
+    #[test]
+    fn apps_still_reach_the_taskbar_through_the_host() {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+        use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
+        use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WINDOW_STYLE};
+
+        unsafe extern "system" fn plain(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        let make = |class: windows::core::PCWSTR, ex: WINDOW_EX_STYLE| unsafe {
+            CreateWindowExW(ex, class, w!("test"), WINDOW_STYLE(WS_POPUP.0), 0, 0, 10, 10, None, None, GetModuleHandleW(None).ok().map(Into::into), None)
+                .expect("a test window")
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            // Already registered when the host ran in this process: fine either way.
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+                lpszClassName: w!("Shell_TrayWnd"),
+                ..Default::default()
+            });
+        }
+        let explorer = taskbar::primary().filter(|real| !unsafe { GetPropW(*real, TASKBAND) }.is_invalid());
+        let real = explorer.unwrap_or_else(|| {
+            let real = make(w!("Shell_TrayWnd"), WINDOW_EX_STYLE(0));
+            let band = make(w!("STATIC"), WINDOW_EX_STYLE(0));
+            unsafe { SetPropW(real, TASKBAND, Some(HANDLE(band.0))) }.expect("the stand-in's button window");
+            real
+        });
+        eprintln!("taskbar: {}", if explorer.is_some() { "Explorer's" } else { "a stand-in" });
+        // The host: first of its class, as `raise` keeps it.
+        let host = make(w!("Shell_TrayWnd"), WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE);
+        assert_eq!(unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok(), Some(host), "the host is found first");
+        let init = || unsafe { CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER).and_then(|t| t.HrInit().map(|_| t)) };
+        // What Muse met: Windows finds no button window on the host.
+        let before = init();
+        eprintln!("HrInit with a bare host: {:?}", before.as_ref().map(|_| ()));
+        assert!(before.is_err(), "a host without the button window breaks ITaskbarList, as reported");
+
+        share_taskband(host, real);
+        assert_eq!(unsafe { GetPropW(host, TASKBAND) }, unsafe { GetPropW(real, TASKBAND) });
+        let list = init().expect("HrInit through the host");
+        let app = make(w!("STATIC"), WINDOW_EX_STYLE(0));
+        unsafe {
+            list.AddTab(app).expect("AddTab");
+            list.DeleteTab(app).expect("DeleteTab");
+        }
+
+        // Explorer restarted with a new button window: the host follows; Explorer without one: the host has none either.
+        if explorer.is_none() {
+            let band = make(w!("STATIC"), WINDOW_EX_STYLE(0));
+            unsafe { SetPropW(real, TASKBAND, Some(HANDLE(band.0))) }.unwrap();
+            share_taskband(host, real);
+            assert_eq!(unsafe { GetPropW(host, TASKBAND) }, HANDLE(band.0));
+            let list = init().expect("HrInit after a restart");
+            unsafe {
+                list.AddTab(app).expect("AddTab after a restart");
+                list.DeleteTab(app).expect("DeleteTab after a restart");
+            }
+            unsafe { RemovePropW(real, TASKBAND) }.unwrap();
+            share_taskband(host, real);
+            assert!(unsafe { GetPropW(host, TASKBAND) }.is_invalid());
+        }
+        unsafe {
+            let _ = RemovePropW(host, TASKBAND);
+            let _ = DestroyWindow(host);
+            let _ = DestroyWindow(app);
+        }
     }
 
     #[test]

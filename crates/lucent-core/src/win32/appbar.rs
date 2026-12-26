@@ -6,7 +6,7 @@
 //!   dock window's popover space, and only while the dock stays on screen (no auto-hide).
 //! * Every appbar is removed by `release_all`, called from `taskbar::restore` (every exit path, the emergency hotkey,
 //!   session end, panics). It is lock-free: the registered windows sit in atomics.
-//! * Their handles are mirrored to `%APPDATA%\lucent\appbars.json`; the guardian removes them after a hard kill
+//! * Their handles are mirrored to `%APPDATA%\airybar\appbars.json`; the guardian removes them after a hard kill
 //!   (Explorer keeps a dead appbar's band otherwise), and so does the next launch.
 //!
 //! One appbar per docked monitor, each a 1x1 click-through window owned by the sentinel thread (an appbar needs a
@@ -166,7 +166,7 @@ pub fn repair_from_persisted() {
 }
 
 fn state_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("appbars.json"))
+    super::state_dir().map(|dir| dir.join("appbars.json"))
 }
 
 fn persist() {

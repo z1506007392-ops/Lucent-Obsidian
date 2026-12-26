@@ -2,7 +2,7 @@
 //!
 //! Safety invariants:
 //! * The original AppBar state is captured once, before any modification, and mirrored to
-//!   `%APPDATA%\lucent\taskbar_state.json` so a hard-killed session can be repaired on next launch.
+//!   `%APPDATA%\airybar\taskbar_state.json` so a hard-killed session can be repaired on next launch.
 //! * `restore()` is idempotent, lock-free on the hot path and safe to call from panic hooks,
 //!   console handlers and session-end messages.
 
@@ -55,7 +55,7 @@ static CURRENT_MODE: AtomicI64 = AtomicI64::new(0);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
 fn state_file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("lucent").join("taskbar_state.json"))
+    super::state_dir().map(|dir| dir.join("taskbar_state.json"))
 }
 
 fn persist_original(state: u32) {

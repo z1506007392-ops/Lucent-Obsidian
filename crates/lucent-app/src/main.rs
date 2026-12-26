@@ -46,6 +46,7 @@ mod switcher;
 mod toast;
 mod ui;
 mod widgets;
+mod window_drag;
 mod watch;
 
 use std::collections::{HashMap, HashSet};
@@ -239,7 +240,7 @@ fn parse_args() -> Result<Options, String> {
                 if tab.is_some() {
                     args.next();
                 }
-                o.open_settings = Some(tab.unwrap_or(settings::Tab::General));
+                o.open_settings = Some(tab.unwrap_or(settings::Tab::Appearance));
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -460,8 +461,8 @@ fn start_icon_thread(proxy: EventLoopProxy<UserEvent>) -> Sender<String> {
                 std::fs::read(path).ok().and_then(|b| ui::icons::icon_mips(&b)).or_else(|| ui::icons::icon_mips(&apps_enum::icon_png(path)?))
             } else if let Some(name) = key.strip_prefix("media:") {
                 ui::icons::picture_bytes(name).and_then(|b| ui::icons::icon_mips(&b))
-            } else if key.starts_with("settings:") {
-                settings::nav_png(&key).and_then(ui::icons::icon_mips)
+            } else if let Some(id) = key.strip_prefix(settings::STONE) {
+                settings::stone_mips(id)
             } else if key.starts_with("metric:") {
                 widgets::system::metric_png(&key).and_then(ui::icons::icon_mips)
             } else if key.starts_with("devices:") {
@@ -561,7 +562,7 @@ fn run(cmd: Command, wake: Sender<()>) {
             Command::RunAsAdmin(target) => apps_enum::launch_elevated(target),
             Command::Activate(hwnd) => apps_enum::toggle_window(*hwnd),
             Command::Focus(hwnd) => window_previews::focus(*hwnd),
-            Command::Close(hwnds) => hwnds.iter().map(|&h| apps_enum::close_window(h)).collect(),
+            Command::Close(hwnds) => apps_enum::close_windows(hwnds),
             Command::Kill(hwnds) => kill_windows(hwnds),
             Command::Reveal(target) => app_search::open_path(target),
             // Quoted, as Explorer's own « Copy as path » gives it.
@@ -594,7 +595,7 @@ fn run(cmd: Command, wake: Sender<()>) {
             }),
             Command::ShowDesktop => apps_enum::toggle_desktop(),
             // The Start menu is drawn by the dock (widgets/start.rs); Settings come with Step 4.
-            Command::Start(_) | Command::TrayOrder { .. } => Ok(()),
+            Command::Start(_) | Command::TrayOrder { .. } | Command::OpenOrder(_) => Ok(()),
             Command::Quit | Command::AddWidgets | Command::Settings | Command::Undo => Ok(()),
             Command::Apply(_) | Command::RemoveWidget(_) | Command::MoveWidget(..) | Command::PickStartPicture | Command::ResetStartPicture => Ok(()),
             Command::PinStart { .. } | Command::UnpinStart(_) => Ok(()),
@@ -1271,6 +1272,7 @@ fn copy_look(to: &mut Settings, from: &Settings) {
     to.start_button_round = from.start_button_round;
     to.start_slot = from.start_slot;
     to.apps_max = from.apps_max;
+    to.split_open_apps = from.split_open_apps;
     to.apps_scope = from.apps_scope.clone();
     to.position = from.position.clone();
     to.size = from.size.clone();
@@ -1579,8 +1581,10 @@ impl App {
     fn apply_for(&mut self, event_loop: &ActiveEventLoop, n: usize, s: Settings) {
         let s = match n {
             0 => {
+                // The day's or night's theme just picked becomes the theme shown first: the screens take that one too.
+                let s = self.synced_look(s);
                 self.all_looks_follow(&s);
-                s
+                return self.apply_synced(event_loop, s, true);
             }
             n => {
                 if let Some(name) = self.bars.get(n - 1).and_then(|b| b.monitor.name()) {
@@ -2284,6 +2288,15 @@ impl App {
                 }
                 return;
             }
+            Command::OpenOrder(order) => {
+                apps_enum::set_open_order(order);
+                ui::drag::rank_open(&mut self.apps, order);
+                for (_, bar) in self.bars.iter_mut().enumerate().filter(|(k, _)| *k != i) {
+                    bar.dock.set_apps(self.apps.clone());
+                    bar.redraw();
+                }
+                return;
+            }
             Command::SaveOrder(order) => {
                 // Every dock shows the new order at once.
                 self.settings.app_order = order.clone();
@@ -2604,7 +2617,7 @@ impl App {
         // Settings is never excluded from capture nor backed by a live capture of the desktop: dwm.exe crashed (udwm.dll
         // access violation, the whole screen froze) as it opened with that big excluded window over a duplicated output.
         let scale = bar.scale;
-        let tab = tab.unwrap_or(settings::Tab::General);
+        let tab = tab.unwrap_or(settings::Tab::Appearance);
         match settings::SettingsPanel::new(event_loop, &mut self.gpus, work, scale, self.lang, self.settings.settings_always_on_top, tab) {
             Ok(mut p) => {
                 p.set_presets(presets::load(self.host.db()));
@@ -2845,16 +2858,22 @@ impl App {
         let s = self.synced_look(self.settings.clone());
         if s.theme != self.settings.theme || s.accent != self.settings.accent {
             self.all_looks_follow(&s);
-            self.apply_settings(event_loop, s, false);
+            self.apply_synced(event_loop, s, false);
             self.settings_save = Some(Instant::now() + Duration::from_millis(250));
         }
     }
 
     fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
+        let new = self.synced_look(new);
+        self.apply_synced(event_loop, new, save);
+    }
+
+    /// `apply_settings` for a look already synced. Never synced twice: night falling between the two would take the
+    /// day's theme for one picked by hand and save it as the night's.
+    fn apply_synced(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
         if save {
             self.remember();
         }
-        let new = self.synced_look(new);
         let old = std::mem::replace(&mut self.settings, new.clone());
         if old.start_button_image_path != new.start_button_image_path {
             self.retired_icons.extend(old.start_button_image_path.iter().cloned());
@@ -2985,6 +3004,8 @@ impl App {
                     let extras = n_bars > 1 && new.glass_all_monitors;
                     graphics::configure(Some(bar.hwnd.0 as isize), bar.body == Body::Live, self.options.snapshot || new.capture_visible, extras);
                 }
+                let icons = |s: &Settings| (s.apps_max, s.split_open_apps);
+                let apps = apps || icons(&own) != icons(&bar.dock.settings);
                 bar.dock.apply_settings(own, lang);
                 if new.disabled_modules != old.disabled_modules || new.bars_per_screen != old.bars_per_screen {
                     let l = self.layout_of(&self.bars[i].monitor);
@@ -3714,7 +3735,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let Dropped::Files(paths) = what else { return };
-                if let Some(slot) = bar.dock.pin_destination(p) {
+                if let Some(slot) = bar.dock.pin_destination(p).map(|slot| bar.dock.saved_slot(slot)) {
                     let proxy = self.proxy.clone();
                     let _ = std::thread::Builder::new().name("lucent-pin-drop".into()).spawn(move || {
                         let pins: Vec<_> = paths.into_iter().filter_map(apps_enum::dropped_pin).collect();
@@ -4259,9 +4280,7 @@ fn main() {
     }
     // A start that never shows a bar must still leave a trace (#190: only the guardian's line was written).
     lucent_core::win32::exit_log(concat!("airybar: started ", env!("CARGO_PKG_VERSION")));
-    // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,
-    // invariant 4b), before anything opens it.
-    lucent_core::storage::db::migrate_legacy_data();
+    lucent_core::storage::leftovers::adopt_taskbar_state();
     // Lucent's settings, pins and widget layout come from its database.
     let db = match Db::open() {
         Ok(db) => db,
@@ -4350,6 +4369,7 @@ fn main() {
     if let Err(err) = host.db().forget_secrets() {
         eprintln!("[airybar] could not delete the stored secrets: {err}");
     }
+    let _ = std::thread::Builder::new().name("lucent-leftovers".into()).spawn(lucent_core::storage::leftovers::remove);
     let db_start_pins: Option<Vec<serde_json::Value>> = stored_start_pins(host.db());
     let screen_settings: std::collections::BTreeMap<String, Settings> = host.db().kv_get("screen_settings").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
     let body = if options.test_pill { body } else { shared_body(&settings, &screen_settings, dxgi_capture::live_supported()) };
@@ -4466,7 +4486,7 @@ mod tests {
         let pin = |id: &str| apps_enum::Pin { target: id.into(), name: id.into(), icon_key: id.into(), exe: None };
         let apps = ["c", "a", "b"].map(|id| AppEntry {
             id: id.into(), name: id.into(), exe_path: None, icon_key: id.into(),
-            pinned_path: Some(id.into()), launch_path: Some(id.into()), windows: vec![], is_active: false,
+            pinned_path: Some(id.into()), launch_path: Some(id.into()), windows: vec![], is_active: false, opened: None,
         });
         let saved = ["closed", "c", "x"].map(String::from);
         let incoming = ["x", "X", "A", "y"].map(pin).to_vec();
@@ -4490,6 +4510,12 @@ mod tests {
         let mut bar = old.clone();
         copy_look(&mut bar, &own);
         assert_eq!(bar.window_gap, 8.0);
+        // Day and night themes: the day's one picked by day is the theme that changes, once the look is synced.
+        let old = Settings { auto_theme: "windows".into(), theme: "frost".into(), day_theme: "frost".into(), night_theme: "black".into(), ..old };
+        let mut new = Settings { day_theme: "rose".into(), ..old.clone() };
+        lucent_core::appearance::sync_day_night(&old, &mut new, Some(false));
+        follow_look(&mut own, &old, &new);
+        assert_eq!(own.theme, "rose");
     }
 
     #[test]

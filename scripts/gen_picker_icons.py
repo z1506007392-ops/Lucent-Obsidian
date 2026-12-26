@@ -1,11 +1,10 @@
-"""Settings sidebar and widget picker icons, cut from the user's renders (« LUCENT - ICONES APPLE-STYLE »).
+"""The widget picker's icons, cut from the user's render (« LUCENT - ICONES APPLE-STYLE »).
 
-design/settings-icons.jpg: ten tiles, two rows of five, in Settings sidebar order.
 design/picker-icons.jpg: nine tiles, three rows of three, in picker sidebar order (Tous … « n dans le dock »).
 Each tile is cropped, its corners cut away with an anti-aliased rounded square (the render's own corner radius) so the
 sheet's background never shows, and saved at 256 px.
 
-Run: python -P scripts/gen_settings_icons.py  (writes crates/lucent-app/assets/{settings,picker}/<id>.png)
+Run: python -P scripts/gen_picker_icons.py  (writes crates/lucent-app/assets/picker/<id>.png)
 """
 
 import os
@@ -17,10 +16,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ASSETS = os.path.join(ROOT, "crates", "lucent-app", "assets")
 
-# (sheet, output folder, tile side px, column x, row y, names): tile top-left corners measured from each sheet.
+# (sheet, output folder, tile side px, column x, row y, names): tile top-left corners measured from the sheet.
 SHEETS = [
-    ("settings-icons.jpg", "settings", 272, [125, 494, 864, 1233, 1602], [230, 678],
-     [["general", "appearance", "widgets", "modules", "calendar"], ["accounts", "integrations", "automations", "advanced", "about"]]),
     ("picker-icons.jpg", "picker", 178, [544, 910, 1277], [201, 498, 796],
      [["all", "apps", "ai"], ["media", "productivity", "social"], ["system", "utilities", "dock"]]),
 ]

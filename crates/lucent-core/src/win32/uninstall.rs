@@ -96,6 +96,13 @@ fn entries() -> Vec<Entry> {
     out
 }
 
+/// One of `names` is installed: its entry is there and so is its folder or program.
+pub fn installed(names: &[&str]) -> bool {
+    entries().iter().filter(|e| names.contains(&e.name.as_str())).any(|e| {
+        [&e.location, &e.icon].iter().any(|p| !p.trim().is_empty() && std::path::Path::new(p.trim().trim_matches('"')).exists())
+    })
+}
+
 fn norm(path: &str) -> String {
     clean_app_path(path).replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }

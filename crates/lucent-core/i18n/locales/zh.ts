@@ -169,6 +169,7 @@ export const zh: Dictionary = {
   "setup.fullscreen.label": "应用或游戏全屏时自动隐藏任务栏",
   "setup.fullscreen.hint": "在全屏应用和 Valorant 等无边框游戏中隐藏 Airybar，鼠标快速下移也不会唤出任务栏。",
 
+  "category.All": "全部",
   "category.Apps": "应用",
 
   "category.Productivity": "效率",
@@ -422,7 +423,7 @@ export const zh: Dictionary = {
 
   "settings.pollMinutes": "服务商刷新间隔（分钟）",
   "settings.storage": "存储",
-  "settings.storageHint": "布局、便笺、待办、屏幕使用时间和加密的密钥",
+  "settings.storageHint": "布局、便笺、待办和加密的密钥",
   "settings.glassCapture": "液态玻璃背景",
   "settings.glassCaptureHint": "背景来源和状态",
   "settings.safety": "安全",
@@ -543,7 +544,7 @@ export const zh: Dictionary = {
   "settings.appsMax.all": "全部",
 
   "recipes.title": "配方",
-  "recipes.desc": "配方就是把程序坞的布局和外观存成一个文件。应用一个入门配方，或分享你自己的。",
+  "recipes.desc": "把程序坞的布局和外观存成一份。应用一个入门配方，或保存你自己的。",
   "recipes.apply": "应用",
   "recipes.confirmTitle": "应用“{name}”？",
   "recipes.confirmHint": "当前的小组件和外观将被替换。如需保留副本，请先导出。",
